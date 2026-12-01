@@ -7,7 +7,8 @@ from scipy.signal import butter, filtfilt
 
 import analyze_dbs.erna as erna_module
 from analyze_dbs.erna import (UnmeasurableWaveform, _fixed_slots, coastline_index, erna_measures, erna_rms, filtered_erna_window, find_extrema,
-                              lowpass_600, time_axis_ms, truncate_extrema, wave_parameters, zscore_baselines)
+                              lowpass_600, time_axis_ms, truncate_extrema, wave_parameters, zscore_baselines,
+                              apply_zscore)
 
 N = 2295 #a full stage 1 post-processed waveform at 48.8 kHz
 
@@ -959,19 +960,20 @@ def shifted(values, by):
 
 
 def test_zscore_baselines_two_channels_two_conditions_hand_values():
-    #the plan's test. B sits 100 above A. A has a paired condition whose epochs end at 6 ms, 2 ms before the study's
-    #latest time (8), so it adds 3 pre samples and no post samples. Depth d2 has its own SD.
-    table = pd.concat([wave(A, PRE | POST), wave(A, PRE, end=6.0, condition="paired_1.93_1"),
+    #the plan's test. B sits 100 above A. A's paired condition sits 50 above its single and its epochs run to 20 ms,
+    #but only the single pulses set the baseline (Garrett's choice, 2026-12-01), so it changes neither the means, the
+    #SD nor the end (8 ms). Depth d2 has its own SD.
+    table = pd.concat([wave(A, PRE | POST), wave(A, shifted(PRE | POST, 50), end=20.0, condition="paired_1.93_1"),
                        wave(B, shifted(PRE | POST, 100)),
                        wave(("p1", "d2", "stim2", "dbs_3_2"), {-1.75: 0.0, -1.5: 0.0, -1.25: 0.0,
                                                                7.25: 0.0, 7.5: 2.0, 7.75: 0.0, 8.0: 2.0})])
     means, sd = zscore_baselines(table, post_ms=1)
-    #A: pre is 1,2,3,1,2,3 (mean 2, sum of squares 4, df 5), post mean 5 -> (2 + 5)/2
+    #A: pre 1,2,3 (mean 2), post 4,6,4,6 (mean 5) -> (2 + 5)/2
     assert means[A] == pytest.approx(3.5)
     assert means[B] == pytest.approx(103.5)
     assert means[("p1", "d2", "stim2", "dbs_3_2")] == pytest.approx(0.5) #(0 + 1)/2
-    #d1: sums of squares 4 + 4 + 2 + 4 over df 5 + 3 + 2 + 3. The 100 between A and B doesn't count
-    assert sd[("p1", "d1")] == pytest.approx(np.sqrt(14/13))
+    #d1: sums of squares 2 + 4 (A) + 2 + 4 (B) over df 2 + 3 + 2 + 3. The 100 between A and B doesn't count
+    assert sd[("p1", "d1")] == pytest.approx(np.sqrt(12/10))
     #d2: pre has no spread (0 over df 2), post 0,2,0,2 has sum of squares 4 over df 3
     assert sd[("p1", "d2")] == pytest.approx(np.sqrt(4/5))
     assert len(means) == 3 and len(sd) == 2
@@ -1059,8 +1061,6 @@ def test_zscore_baselines_the_same_pair_under_two_stim_contacts_is_two_channels(
     assert means[J] == pytest.approx(13.5)
 
 
-@pytest.mark.xfail(strict=True, reason="found by Codex 2026-12-01: a window whose values are all NaN has count 0, so "
-                   "df = -1 takes one off the pooled denominator. Remove this mark when the fix lands")
 def test_zscore_baselines_a_window_of_only_nan_values_adds_nothing_to_the_sd():
     #K's pre window holds 3 rows, all NaN: it should count like no samples at all (its post window adds df 3, no spread)
     K = ("p1", "d1", "stim2", "dbs_7_6")
@@ -1079,18 +1079,29 @@ def test_zscore_baselines_a_level_offset_between_channels_does_not_change_the_sd
     assert means[B] - means[A] == pytest.approx(1000)
 
 
-def test_zscore_baselines_conditions_share_a_baseline_so_their_level_difference_counts_as_spread():
-    #every condition of a channel lands in the same windows (Garrett's choice, 2026-11-29). A's paired condition sits
-    #10 above its single in the pre window: pre is 1,2,3,11,12,13 (mean 7, sum of squares 154, df 5)
-    table = pd.concat([wave(A, PRE | POST), wave(A, shifted(PRE, 10), end=6.0, condition="paired_1.93_1")])
+def test_zscore_baselines_only_single_pulses_set_the_baseline():
+    #Garrett's choice, 2026-12-01. A's burst (all 1000) runs to 20 ms and B has only paired rows: the burst changes
+    #neither A's end (8 ms) nor its windows, and B gets no baseline
+    table = pd.concat([wave(A, PRE | POST), wave(A, {}, end=20.0, condition="burst_10"),
+                       wave(B, PRE | POST, condition="paired_1.93_1")])
     means, sd = zscore_baselines(table, post_ms=1)
-    assert means[A] == pytest.approx((7 + 5)/2)
-    assert sd[("p1", "d1")] == pytest.approx(np.sqrt((154 + 4)/(5 + 3)))
+    assert means[A] == pytest.approx(3.5)
+    assert B not in means.index
+    assert sd[("p1", "d1")] == pytest.approx(np.sqrt(6/5))
+    #another condition can be named instead
+    means, _ = zscore_baselines(table, post_ms=1, baseline_condition="paired_1.93_1")
+    assert list(means.index) == [B]
+    assert means[B] == pytest.approx(3.5)
+
+
+def test_zscore_baselines_with_no_single_pulse_rows_raises():
+    with pytest.raises(ValueError, match="no 'single' rows"):
+        zscore_baselines(wave(A, PRE | POST, condition="burst_10"), post_ms=1)
 
 
 def test_zscore_baselines_ignores_other_columns():
     table = wave(A, PRE | POST)
-    extra = table.assign(isi_ms=99.9, value_z=-7.0, condition="burst_10", location="lead1")
+    extra = table.assign(isi_ms=99.9, value_z=-7.0, location="lead1")
     m1, s1 = zscore_baselines(table, post_ms=1)
     m2, s2 = zscore_baselines(extra, post_ms=1)
     pd.testing.assert_series_equal(m1, m2)
@@ -1103,8 +1114,138 @@ def test_zscore_baselines_default_windows_on_the_stage1_grid():
     #(the cut at 44.97 - 5 ms falls 0.14 samples past sample 2049). n consecutive numbers have a sum of squares of
     #(n^3 - n)/12 around their mean
     table = pd.DataFrame({"study_id": "p1", "depth": "d1", "stim_contact": "stim2", "channel": "dbs_3_2",
-                          "time_ms": time_axis_ms(N, FS), "value": np.arange(N, dtype=float)})
+                          "condition": "single", "time_ms": time_axis_ms(N, FS), "value": np.arange(N, dtype=float)})
     means, sd = zscore_baselines(table)
     assert means[A] == pytest.approx((25 + 2172)/2)
     ss = (49**3 - 49)/12 + (245**3 - 245)/12
     assert sd[("p1", "d1")] == pytest.approx(np.sqrt(ss/(48 + 244)))
+
+
+#apply_zscore
+
+def z_at(z, condition, t, channel="dbs_3_2"):
+    """The value_z of one sample: the row with this condition, time and channel."""
+    return z[(z["condition"] == condition) & (z["time_ms"] == t) & (z["channel"] == channel)]["value_z"].item()
+
+
+def test_apply_zscore_hand_values_for_3_samples():
+    #the plan's test. A's single pulses set its zero (pre 1,2,3 mean 2, post 4,6,4,6 mean 5 -> 3.5) and the ruler
+    #(sums of squares 2 + 4 over df 2 + 3 -> sqrt(6/5)). The paired sample gets the same zero and ruler
+    table = pd.concat([wave(A, PRE | POST | {0.0: 5.0, 2.0: -1.0}), wave(A, {0.0: 8.0}, condition="paired_1.93_1")])
+    z = apply_zscore(table, zscore_baselines(table, post_ms=1))
+    assert z_at(z, "single", 0.0) == pytest.approx((5 - 3.5)/np.sqrt(6/5))
+    assert z_at(z, "single", 2.0) == pytest.approx((-1 - 3.5)/np.sqrt(6/5))
+    assert z_at(z, "paired_1.93_1", 0.0) == pytest.approx((8 - 3.5)/np.sqrt(6/5))
+
+
+def test_apply_zscore_each_channel_its_own_zero_each_depth_its_own_ruler():
+    #B is A plus 100 at the same depth (same ruler, its own zero). C at depth d2 is A times 2 (zero 7, ruler
+    #2 x sqrt(6/5)). The same shape gives the same z in all three
+    C = ("p1", "d2", "stim2", "dbs_3_2")
+    shape = PRE | POST | {0.0: 5.0}
+    table = pd.concat([wave(A, shape), wave(B, shifted(shape, 100)), wave(C, {t: 2*v for t, v in shape.items()})])
+    z = apply_zscore(table, zscore_baselines(table, post_ms=1))
+    at_0 = z[z["time_ms"] == 0.0].set_index(["depth", "channel"])
+    assert at_0.loc[("d1", "dbs_4_3"), "zero"] == pytest.approx(103.5)
+    assert at_0.loc[("d2", "dbs_3_2"), "ruler"] == pytest.approx(2*np.sqrt(6/5))
+    assert at_0["value_z"].tolist() == pytest.approx([(5 - 3.5)/np.sqrt(6/5)]*3)
+
+
+def test_apply_zscore_keeps_rows_order_and_index_and_leaves_the_input_alone():
+    #reversed, with the repeated index labels pd.concat leaves when two waveforms are stacked
+    table = pd.concat([wave(B, shifted(PRE | POST, 100)), wave(A, PRE | POST)]).iloc[::-1]
+    before = table.copy()
+    z = apply_zscore(table, zscore_baselines(table, post_ms=1))
+    assert list(z.index) == list(table.index)
+    assert z["time_ms"].tolist() == table["time_ms"].tolist()
+    assert z["channel"].tolist() == table["channel"].tolist()
+    assert list(z.columns) == list(table.columns) + ["zero", "ruler", "value_z"]
+    pd.testing.assert_frame_equal(table, before)
+
+
+def test_apply_zscore_a_channel_with_no_baseline_gets_missing_z():
+    #B has only paired rows, so zscore_baselines gives it no zero: its z is missing, A's is not
+    table = pd.concat([wave(A, PRE | POST), wave(B, PRE | POST, condition="paired_1.93_1")])
+    z = apply_zscore(table, zscore_baselines(table, post_ms=1))
+    assert z[z["channel"] == "dbs_4_3"]["value_z"].isna().all()
+    assert z[z["channel"] == "dbs_3_2"]["value_z"].notna().all()
+
+
+def test_apply_zscore_a_ruler_of_0_gives_infinite_z():
+    #every baseline sample is 2: zero 2, ruler 0. 5 is infinitely far away, and 2 is 0/0
+    table = wave(A, {t: 2.0 for t in PRE | POST} | {0.0: 5.0, 1.0: 2.0})
+    z = apply_zscore(table, zscore_baselines(table, post_ms=1))
+    assert z_at(z, "single", 0.0) == np.inf
+    assert np.isnan(z_at(z, "single", 1.0))
+
+
+def test_apply_zscore_twice_raises_instead_of_overwriting():
+    table = wave(A, PRE | POST)
+    baselines = zscore_baselines(table, post_ms=1)
+    with pytest.raises(ValueError, match="overlap"):
+        apply_zscore(apply_zscore(table, baselines), baselines)
+
+
+def test_zscore_baselines_raises_on_a_missing_label_or_an_infinite_value():
+    #a row with no channel at 20 ms would move p1's end past A's post window, and an infinite sample would add
+    #degrees of freedom with no spread: both have to fail loudly
+    no_label = wave(A, {}, end=20.0).iloc[[-1]].assign(channel=np.nan)
+    with pytest.raises(ValueError, match="missing label"):
+        zscore_baselines(pd.concat([wave(A, PRE | POST), no_label]), post_ms=1)
+    with pytest.raises(ValueError, match="infinite"):
+        zscore_baselines(wave(A, PRE | POST | {-1.5: np.inf}), post_ms=1)
+
+
+def test_zscore_baselines_matches_the_condition_name_exactly():
+    #sham_single (zero current, stage 2) contains "single" but is not a single pulse
+    table = pd.concat([wave(A, PRE | POST), wave(A, shifted(PRE | POST, 50), condition="sham_single")])
+    means, sd = zscore_baselines(table, post_ms=1)
+    assert means[A] == pytest.approx(3.5)
+    assert sd[("p1", "d1")] == pytest.approx(np.sqrt(6/5))
+
+
+def test_apply_zscore_two_studies_with_the_same_labels_get_their_own_baselines():
+    #p2 has the same depth, stim contact and channel names as p1, at twice the size and 10 higher
+    F = ("p2", "d1", "stim2", "dbs_3_2")
+    table = pd.concat([wave(A, PRE | POST | {0.0: 5.0}), wave(F, {t: 2*v + 10 for t, v in (PRE | POST).items()} |
+                                                                    {0.0: 20.0})])
+    z = apply_zscore(table, zscore_baselines(table, post_ms=1))
+    at_0 = z[z["time_ms"] == 0.0].set_index("study_id")
+    assert at_0.loc["p2", "zero"] == pytest.approx(17.0) #2 x 3.5 + 10
+    assert at_0.loc["p2", "ruler"] == pytest.approx(2*np.sqrt(6/5))
+    assert at_0["value_z"].tolist() == pytest.approx([(5 - 3.5)/np.sqrt(6/5)]*2)
+
+
+def test_apply_zscore_the_same_pair_under_two_stim_contacts_gets_its_own_zero():
+    J = ("p1", "d1", "stim3", "dbs_3_2") #same pair name as A, other stim contact, 10 higher
+    table = pd.concat([wave(A, PRE | POST | {0.0: 5.0}), wave(J, shifted(PRE | POST | {0.0: 5.0}, 10))])
+    z = apply_zscore(table, zscore_baselines(table, post_ms=1))
+    at_0 = z[z["time_ms"] == 0.0].set_index("stim_contact")
+    assert at_0.loc["stim3", "zero"] == pytest.approx(13.5)
+    assert at_0["value_z"].tolist() == pytest.approx([(5 - 3.5)/np.sqrt(6/5)]*2)
+
+
+def test_apply_zscore_a_depth_with_no_ruler_gets_missing_z():
+    #d2 has a zero but its ruler is taken out: its rows must not borrow another depth's ruler
+    C = ("p1", "d2", "stim2", "dbs_3_2")
+    table = pd.concat([wave(A, PRE | POST), wave(C, PRE | POST)])
+    means, sd = zscore_baselines(table, post_ms=1)
+    z = apply_zscore(table, (means, sd.drop(("p1", "d2"))))
+    assert z[z["depth"] == "d2"]["value_z"].isna().all()
+    assert z[z["depth"] == "d1"]["value_z"].notna().all()
+
+
+def test_apply_zscore_replaces_an_old_value_z():
+    table = wave(A, PRE | POST | {0.0: 5.0}).assign(value_z=-7.0)
+    z = apply_zscore(table, zscore_baselines(table, post_ms=1))
+    assert z_at(z, "single", 0.0) == pytest.approx((5 - 3.5)/np.sqrt(6/5))
+
+
+def test_apply_zscore_raises_on_baselines_with_a_key_twice():
+    #e.g. two blocks' baselines stacked: every matching row would be copied
+    table = wave(A, PRE | POST)
+    means, sd = zscore_baselines(table, post_ms=1)
+    with pytest.raises(ValueError):
+        apply_zscore(table, (pd.concat([means, means]), sd))
+    with pytest.raises(ValueError):
+        apply_zscore(table, (means, pd.concat([sd, sd])))

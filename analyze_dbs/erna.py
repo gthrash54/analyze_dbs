@@ -448,47 +448,72 @@ def coastline_index(signal, times, t1=3, t2=20, noise_ms=7, end_ms=None):
     return coastline_idx
 
 
-def zscore_baselines(table, pre=(-2,-1), post_ms=5):
+def zscore_baselines(table, pre=(-2,-1), post_ms=5, baseline_condition="single"):
     """
     The baseline for z-scoring (Sarah's z-score, incrementingExperiment_pull_wave_parameters.m:346-370, changed to
-    option B from the Walker list, Q4): a zero for each channel and one ruler for each subject and depth.
+    option B from the Walker list, Q4): a zero for each channel and one ruler for each subject and depth, taken from
+    the single pulses only (baseline_condition) and used for every condition.
         z = (value - channel mean) / pooled SD          (apply_zscore does this step)
     The baseline comes from stretches with no response: the pre window (pre[0] < t < pre[1] ms, both ends left out,
-    as hers) and the post window (end - post_ms < t <= end, as hers), where end is the subject's latest time anywhere
-    in the table.
+    as hers) and the post window (end - post_ms < t <= end, as hers), where end is the subject's latest single-pulse
+    time in the table.
     - Channel mean: one per (study_id, depth, stim_contact, channel), the average of its pre window mean and its post
-      window mean. With no post samples it is the pre mean alone, and with no pre samples it is NaN, as in her code
-      (her mean skips a missing post mean, and her left join drops a group with no pre rows). A channel with no
-      samples in either window is left out.
+      window mean. With no post samples it is the pre mean alone (her mean skips a missing post mean). With no pre
+      samples it is NaN, as in her code (her left join drops a group with no pre rows). A pre window of only missing
+      values gives NaN too, where her mean would fall back on the post mean. A channel with no samples in either
+      window is left out. A channel whose epoch ends inside the post window has only its last few
+      samples there, and their mean still counts for half of its zero.
     - Pooled SD: one per (study_id, depth). Each window of each channel gives its sample variance (N-1, like her
       std) around its own mean, and these are pooled, weighted by their degrees of freedom:
           sqrt( sum((n - 1) x var) / sum(n - 1) )
       A window with one sample has no variance and adds nothing. A channel with no pre samples still adds its post
       window. NaN when no window at that depth has 2 or more samples.
-    Rows are grouped by those labels only, so every condition in the table shares one baseline (Garrett's choice,
-    2026-11-29: a pair-versus-single ratio then reflects the response, not each condition's own noise number).
+    Single pulses only (baseline_condition="single", Garrett's choice, 2026-12-01), and one baseline for every condition (his choice, 2026-11-29:
+    a pair-versus-single ratio then reflects the response, not each condition's own noise number). Why single only:
+    in uh3021 depth 1, putting single, pp0.8 and burst10 into the same windows gave a ruler of 54 uV, against 3.75 uV
+    from single pulses alone. pp0.8's pre window holds a 61 uV spike near -1 ms (probably the pair's first pulse),
+    and burst10 runs to 248 ms, so it alone filled the post window.
     Differences from her code (each is listed in notes_for_walker.md section 1):
     - She pools every channel at a depth into one mean and one SD, so level differences between channels count as
       noise (uh3021 depth 1 single pulses, her table: her SD 26 uV, this one 3.75 uV). Here each channel keeps its
       own zero and only the spread inside each window counts.
     - She averages the pre SD and the post SD. Here the variances are pooled, weighted by degrees of freedom.
-    - She z-scores one condition file at a time, so her end and her baseline are per condition. Here they are shared
-      by every condition in the table. A condition whose epochs end more than post_ms before the latest one adds no
-      post samples, and
-      a level difference between conditions of one channel counts as spread in its windows.
+    - She z-scores one condition file at a time, each with its own windows and end. Here every condition uses the
+      single-pulse baseline. For the single pulses themselves the windows and the end are the same as hers, given
+      the same rows (each of her files holds one target, one stimulating status and one condition).
     Known problem on real data (on the Walker list): in uh3021 depth 1 the 3 pairs made of the two other segments in
     the stimulated contact's row (stim2 dbs_4_3, stim3 dbs_2_4, stim4 dbs_3_2) sit 70 to 137 uV away from 0 in the
-    pre window and near 0 in the post window, so their averaged zero is a level the signal never sits at.
+    pre window and near 0 in the post window, so their averaged zeros (37, -69 and 49 uV) are levels the signal
+    never reaches in the 3 to 20 ms ERNA window.
+    Stage 2: BrainVision epochs start at -1 ms, so the default pre window holds no samples and every channel mean is
+    NaN. Stage 2 needs its own pre window from its measure profile (still to decide). uh3002 has no single pulses.
+    Scope: the table must hold one lead's recordings from one increment, as her files do. Lead and increment are not
+    in the labels, so two leads' dbs_3_2 under the same stim contact would be pooled as one channel.
     Units: the value column's (mV in her tables, volts from preprocess_dbs). The SD is in the same units.
     Input:
     table: a pandas DataFrame in long form, one row per sample, with columns study_id, depth, stim_contact, channel,
-           time_ms and value. Other columns (e.g. condition) are ignored
+           condition, time_ms and value. Other columns are ignored
     pre: (start, end) of the pre window in ms, both ends left out
     post_ms: the length of the post window in ms, ending at the subject's latest time
+    baseline_condition: the condition whose rows set the baseline
     Returns: (channel_means, pooled_sd)
-    channel_means: a Series indexed by (study_id, depth, stim_contact, channel)
+    channel_means: a Series indexed by (study_id, depth, stim_contact, channel). A channel with no single-pulse rows
+                   is not in it, so apply_zscore leaves its z-scores missing
     pooled_sd: a Series indexed by (study_id, depth)
+    Raises a ValueError when the table has no rows of baseline_condition, or when one of those rows has a missing
+    label (study_id, depth, stim_contact, channel) or time, or an infinite value.
     """
+    #only the single pulses set the baseline: a pair's pre window can hold its first pulse, and a long condition
+    #(burst10 runs to 248 ms) would own the post window
+    table = table[table["condition"] == baseline_condition]
+    #fail loudly: with no baseline rows every z-score would come out missing without a word
+    if table.empty:
+        raise ValueError(f"the table has no {baseline_condition!r} rows to take the baseline from")
+    #fail loudly: a row with a missing label still moves the subject's end, and an infinite value adds degrees of
+    #freedom with no spread, so either would shift other channels' baselines without a word
+    labels = ["study_id", "depth", "stim_contact", "channel"]
+    if table[labels + ["time_ms"]].isna().any().any() or np.isinf(table["value"]).any():
+        raise ValueError(f"a {baseline_condition!r} row has a missing label or time, or an infinite value")
     #per channel pre-window noise
     pre_window = table[(table["time_ms"] > pre[0]) & (table["time_ms"] < pre[1])]
     pre_summary = pre_window.groupby(["study_id", "depth", "stim_contact", "channel"])['value'].agg(["mean", 'var', 'count'])
@@ -504,9 +529,46 @@ def zscore_baselines(table, pre=(-2,-1), post_ms=5):
     channel_means[both_means["pre"].isna()] = np.nan #no pre-window samples: no baseline, as in her code
     #part b: pooled SD per  depth
     summary = pd.concat([pre_summary, post_summary]) #stacked: pre rows on top of post rows, same columns
-    summary['df'] = summary['count']-1
+    #a window of only NaN values has count 0, and df -1 would take one off the total: it has to add 0, like no window
+    summary['df'] = (summary['count']-1).clip(lower=0)
     summary['ss'] = summary['var'] * summary['df']
     totals = summary.groupby(level=['study_id', 'depth'])[['ss','df']].sum()
     pooled_sd = np.sqrt(totals['ss']/totals['df'])
     
     return channel_means,pooled_sd
+
+
+def apply_zscore(table, baselines):
+    """
+    z-scores every sample with the baseline from zscore_baselines (Sarah's z-score, M:369-370):
+        value_z = (value - zero) / ruler
+    zero is the row's channel mean, looked up by (study_id, depth, stim_contact, channel), and ruler is its depth's
+    pooled SD, looked up by (study_id, depth). Every condition of a channel gets the same zero (from that channel's
+    single pulses) and the same ruler (pooled from every channel's single pulses at that depth), so z-unit measures
+    from different conditions are on one scale.
+    Rows keep their order and index (each row matches at most one baseline, checked). A row whose channel or depth has no baseline (e.g. a channel with no single-pulse
+    rows) gets a missing value_z. A ruler of 0 (every baseline window flat) gives an infinite z, or a missing one where
+    value equals zero.
+    Differences from her code: her zero and ruler are one per subject and depth (see zscore_baselines). Her join
+    re-sorts the rows (MATLAB outerjoin with MergeKeys) and her table drops mean_forZ and sd_forZ before it is saved.
+    Here the rows keep their order, and the zero and ruler columns stay so any z can be checked by hand.
+    Units: value_z is in baseline SDs (no units). zero and ruler are in the value column's units.
+    Input:
+    table: a pandas DataFrame in long form, one row per sample, with columns study_id, depth, stim_contact, channel
+           and value, e.g. the table passed to zscore_baselines
+    baselines: the pair (channel_means, pooled_sd) that zscore_baselines returns
+    Returns: a new table, the input's rows and columns plus zero, ruler and value_z (an old value_z column is
+    replaced). The input is left unchanged
+    Raises a ValueError (from pandas) when the table already has a zero or ruler column, e.g. when it was z-scored
+    once already, or when the baselines hold a key twice, e.g. baselines from several blocks stacked together.
+    """
+    channel_means, pooled_sd = baselines
+    #look up each row's zero by its channel labels and its ruler by its depth labels. join matches a column of the
+    #table against the Series' index, and the Series' name becomes the new column's name. validate fails loudly if a
+    #key is in the baselines twice, which would copy those rows
+    joined = table.join( channel_means.rename('zero'), on = ["study_id", 'depth', 'stim_contact', 'channel'],
+                        validate="many_to_one")
+    final_table = joined.join(pooled_sd.rename('ruler'), on = ['study_id', 'depth'], validate="many_to_one")
+    #how many baseline SDs each sample sits from its channel's resting level
+    final_table['value_z'] = (final_table['value'] - final_table['zero']) / final_table['ruler']
+    return final_table
