@@ -1,4 +1,5 @@
 import numpy as np
+import pandas as pd
 import pytest
 
 FS = 48828.125
@@ -6,7 +7,7 @@ from scipy.signal import butter, filtfilt
 
 import analyze_dbs.erna as erna_module
 from analyze_dbs.erna import (UnmeasurableWaveform, _fixed_slots, coastline_index, erna_measures, erna_rms, filtered_erna_window, find_extrema,
-                              lowpass_600, time_axis_ms, truncate_extrema, wave_parameters)
+                              lowpass_600, time_axis_ms, truncate_extrema, wave_parameters, zscore_baselines)
 
 N = 2295 #a full stage 1 post-processed waveform at 48.8 kHz
 
@@ -934,3 +935,176 @@ def test_coastline_a_window_with_fewer_than_2_samples_is_unmeasurable():
     signal, times = hand_trace()
     with pytest.raises(UnmeasurableWaveform, match="holds 1 samples"):
         coastline_index(signal, times, t1=3, t2=3.5) #only the 3 ms sample
+
+
+#zscore_baselines
+
+A = ("p1", "d1", "stim2", "dbs_3_2") #(study_id, depth, stim_contact, channel)
+B = ("p1", "d1", "stim2", "dbs_4_3")
+PRE = {-1.75: 1.0, -1.5: 2.0, -1.25: 3.0} #the 3 grid samples inside (-2, -1): mean 2, sum of squares 2 (df 2)
+POST = {7.25: 4.0, 7.5: 6.0, 7.75: 4.0, 8.0: 6.0} #the 4 grid samples inside (7, 8]: mean 5, sum of squares 4 (df 3)
+
+
+def wave(labels, values, end=8.0, start=-3.0, condition="single", fill=1000.0):
+    """One waveform in long form on a 0.25 ms grid (every time exact in binary, so the window edges can be tested
+    exactly). values maps a time to its value. Every other sample is fill, so a sample leaking into a window shows."""
+    study_id, depth, stim_contact, channel = labels
+    times = np.arange(start, end + 0.125, 0.25)
+    return pd.DataFrame({"study_id": study_id, "depth": depth, "stim_contact": stim_contact, "channel": channel,
+                         "condition": condition, "time_ms": times, "value": [values.get(t, fill) for t in times]})
+
+
+def shifted(values, by):
+    return {t: v + by for t, v in values.items()}
+
+
+def test_zscore_baselines_two_channels_two_conditions_hand_values():
+    #the plan's test. B sits 100 above A. A has a paired condition whose epochs end at 6 ms, 2 ms before the study's
+    #latest time (8), so it adds 3 pre samples and no post samples. Depth d2 has its own SD.
+    table = pd.concat([wave(A, PRE | POST), wave(A, PRE, end=6.0, condition="paired_1.93_1"),
+                       wave(B, shifted(PRE | POST, 100)),
+                       wave(("p1", "d2", "stim2", "dbs_3_2"), {-1.75: 0.0, -1.5: 0.0, -1.25: 0.0,
+                                                               7.25: 0.0, 7.5: 2.0, 7.75: 0.0, 8.0: 2.0})])
+    means, sd = zscore_baselines(table, post_ms=1)
+    #A: pre is 1,2,3,1,2,3 (mean 2, sum of squares 4, df 5), post mean 5 -> (2 + 5)/2
+    assert means[A] == pytest.approx(3.5)
+    assert means[B] == pytest.approx(103.5)
+    assert means[("p1", "d2", "stim2", "dbs_3_2")] == pytest.approx(0.5) #(0 + 1)/2
+    #d1: sums of squares 4 + 4 + 2 + 4 over df 5 + 3 + 2 + 3. The 100 between A and B doesn't count
+    assert sd[("p1", "d1")] == pytest.approx(np.sqrt(14/13))
+    #d2: pre has no spread (0 over df 2), post 0,2,0,2 has sum of squares 4 over df 3
+    assert sd[("p1", "d2")] == pytest.approx(np.sqrt(4/5))
+    assert len(means) == 3 and len(sd) == 2
+    assert list(means.index.names) == ["study_id", "depth", "stim_contact", "channel"]
+    assert list(sd.index.names) == ["study_id", "depth"]
+
+
+def test_zscore_baselines_channel_with_no_pre_rows_has_no_baseline():
+    #C starts at -0.5 ms, so it has no pre-window rows: its mean is missing (her left join on the pre window drops
+    #it), but its post window still adds its spread to the depth's SD
+    C = ("p1", "d1", "stim3", "dbs_2_4")
+    table = pd.concat([wave(A, PRE | POST), wave(C, {7.25: 10.0, 7.5: 12.0, 7.75: 10.0, 8.0: 12.0}, start=-0.5)])
+    means, sd = zscore_baselines(table, post_ms=1)
+    assert C in means.index and np.isnan(means[C])
+    assert means[A] == pytest.approx(3.5)
+    assert sd[("p1", "d1")] == pytest.approx(np.sqrt((2 + 4 + 4)/(2 + 3 + 3)))
+
+
+def test_zscore_baselines_no_post_samples_uses_the_pre_mean_alone():
+    #D ends at 6 ms while the study ends at 8, so its post window (7, 8] is empty: her mean skips the missing post mean
+    D = ("p1", "d1", "stim2", "dbs_6_5")
+    table = pd.concat([wave(A, PRE | POST), wave(D, shifted(PRE, 4), end=6.0)])
+    means, sd = zscore_baselines(table, post_ms=1)
+    assert means[D] == pytest.approx(6.0) #pre 5, 6, 7
+    assert sd[("p1", "d1")] == pytest.approx(np.sqrt((2 + 4 + 2)/(2 + 3 + 2)))
+
+
+def test_zscore_baselines_one_sample_window_adds_nothing_to_the_sd():
+    #E starts at -1.25 ms, so its pre window holds one sample: that mean still counts, but it has no spread
+    E = ("p1", "d1", "stim2", "dbs_7_6")
+    means, sd = zscore_baselines(wave(E, {-1.25: 7.0} | POST, start=-1.25), post_ms=1)
+    assert means[E] == pytest.approx(6.0) #(7 + 5)/2
+    assert sd[("p1", "d1")] == pytest.approx(np.sqrt(4/3)) #the post window alone
+    #post_ms=0.25 leaves one post sample (8 ms) too: no window has spread, so there is no SD
+    means, sd = zscore_baselines(wave(E, {-1.25: 7.0} | POST, start=-1.25), post_ms=0.25)
+    assert means[E] == pytest.approx(6.5) #(7 + 6)/2
+    assert np.isnan(sd[("p1", "d1")])
+
+
+def test_zscore_baselines_pre_window_leaves_out_both_ends():
+    #samples exactly at -2 and -1 ms are outside her window (-2 < t < -1)
+    means, _ = zscore_baselines(wave(A, PRE | POST | {-2.0: 500.0, -1.0: -500.0}), post_ms=1)
+    assert means[A] == pytest.approx(3.5)
+    #a window passed in is strict too: (-1.75, -1.25) holds only -1.5 ms (the 0 and 30 on its edges would move the mean)
+    means, _ = zscore_baselines(wave(A, POST | {-1.75: 0.0, -1.5: 2.0, -1.25: 30.0}), pre=(-1.75, -1.25), post_ms=1)
+    assert means[A] == pytest.approx((2 + 5)/2)
+
+
+def test_zscore_baselines_post_window_keeps_the_end_and_leaves_out_end_minus_post_ms():
+    #(end - post_ms, end] = (7, 8]: the 500 at 7 ms is left out, the 5 at 8 ms is kept -> post mean (1 + 1 + 1 + 5)/4
+    means, _ = zscore_baselines(wave(A, PRE | {7.0: 500.0, 7.25: 1.0, 7.5: 1.0, 7.75: 1.0, 8.0: 5.0}), post_ms=1)
+    assert means[A] == pytest.approx((2 + 2)/2)
+
+
+def test_zscore_baselines_end_is_each_studys_own_latest_time():
+    #p2 ends at 6 ms and p1 at 8, so p2's post window is (5, 6]. A shared end of 8 would leave p2 no post samples
+    F = ("p2", "d1", "stim2", "dbs_3_2")
+    p2_post = {5.25: 4.0, 5.5: 6.0, 5.75: 4.0, 6.0: 6.0}
+    means, sd = zscore_baselines(pd.concat([wave(A, PRE | POST), wave(F, PRE | p2_post, end=6.0)]), post_ms=1)
+    assert means[F] == pytest.approx(3.5)
+    assert sd[("p2", "d1")] == pytest.approx(np.sqrt(6/5))
+
+
+def test_zscore_baselines_end_is_per_study_not_per_depth():
+    #d2 ends at 6 ms, d1 at 8, same study: the end is 8 for both, so d2 has no post samples and keeps its pre mean
+    G = ("p1", "d2", "stim2", "dbs_3_2")
+    means, _ = zscore_baselines(pd.concat([wave(A, PRE | POST), wave(G, PRE | {5.25: 50.0, 6.0: 50.0}, end=6.0)]),
+                                post_ms=1)
+    assert means[G] == pytest.approx(2.0)
+
+
+def test_zscore_baselines_a_post_window_with_one_sample_still_sets_half_the_mean():
+    #H ends at 7.25 ms, just inside the study's post window (7, 8]: its one post sample (9) is half of its zero, but
+    #with no spread it adds nothing to the SD
+    H = ("p1", "d1", "stim2", "dbs_6_5")
+    means, sd = zscore_baselines(pd.concat([wave(A, PRE | POST), wave(H, PRE | {7.25: 9.0}, end=7.25)]), post_ms=1)
+    assert means[H] == pytest.approx((2 + 9)/2)
+    assert sd[("p1", "d1")] == pytest.approx(np.sqrt((2 + 4 + 2)/(2 + 3 + 2)))
+
+
+def test_zscore_baselines_the_same_pair_under_two_stim_contacts_is_two_channels():
+    J = ("p1", "d1", "stim3", "dbs_3_2") #same pair name as A, other stim contact
+    means, _ = zscore_baselines(pd.concat([wave(A, PRE | POST), wave(J, shifted(PRE | POST, 10))]), post_ms=1)
+    assert means[A] == pytest.approx(3.5)
+    assert means[J] == pytest.approx(13.5)
+
+
+@pytest.mark.xfail(strict=True, reason="found by Codex 2026-12-01: a window whose values are all NaN has count 0, so "
+                   "df = -1 takes one off the pooled denominator. Remove this mark when the fix lands")
+def test_zscore_baselines_a_window_of_only_nan_values_adds_nothing_to_the_sd():
+    #K's pre window holds 3 rows, all NaN: it should count like no samples at all (its post window adds df 3, no spread)
+    K = ("p1", "d1", "stim2", "dbs_7_6")
+    nan_pre = {-1.75: np.nan, -1.5: np.nan, -1.25: np.nan}
+    _, sd = zscore_baselines(pd.concat([wave(A, PRE | POST), wave(K, nan_pre | {7.25: 0.0, 7.5: 0.0, 7.75: 0.0,
+                                                                                  8.0: 0.0})]), post_ms=1)
+    assert sd[("p1", "d1")] == pytest.approx(np.sqrt((2 + 4)/(2 + 3 + 3)))
+
+
+def test_zscore_baselines_a_level_offset_between_channels_does_not_change_the_sd():
+    #B is A plus 1000: each keeps its own zero, and the SD is A's alone (in her version the 1000 would count as noise)
+    alone_means, alone_sd = zscore_baselines(wave(A, PRE | POST), post_ms=1)
+    means, sd = zscore_baselines(pd.concat([wave(A, PRE | POST), wave(B, shifted(PRE | POST, 1000))]), post_ms=1)
+    assert alone_sd[("p1", "d1")] == pytest.approx(np.sqrt(6/5))
+    assert sd[("p1", "d1")] == pytest.approx(np.sqrt(6/5))
+    assert means[B] - means[A] == pytest.approx(1000)
+
+
+def test_zscore_baselines_conditions_share_a_baseline_so_their_level_difference_counts_as_spread():
+    #every condition of a channel lands in the same windows (Garrett's choice, 2026-11-29). A's paired condition sits
+    #10 above its single in the pre window: pre is 1,2,3,11,12,13 (mean 7, sum of squares 154, df 5)
+    table = pd.concat([wave(A, PRE | POST), wave(A, shifted(PRE, 10), end=6.0, condition="paired_1.93_1")])
+    means, sd = zscore_baselines(table, post_ms=1)
+    assert means[A] == pytest.approx((7 + 5)/2)
+    assert sd[("p1", "d1")] == pytest.approx(np.sqrt((154 + 4)/(5 + 3)))
+
+
+def test_zscore_baselines_ignores_other_columns():
+    table = wave(A, PRE | POST)
+    extra = table.assign(isi_ms=99.9, value_z=-7.0, condition="burst_10", location="lead1")
+    m1, s1 = zscore_baselines(table, post_ms=1)
+    m2, s2 = zscore_baselines(extra, post_ms=1)
+    pd.testing.assert_series_equal(m1, m2)
+    pd.testing.assert_series_equal(s1, s2)
+
+
+def test_zscore_baselines_default_windows_on_the_stage1_grid():
+    #a full stage 1 waveform (sample 98 is time 0, 48.8 kHz) whose value is its sample number. The pre window
+    #(-2, -1) ms holds samples 1-49 (sample 0 is at -2.007 ms) and the last 5 ms holds samples 2050-2294
+    #(the cut at 44.97 - 5 ms falls 0.14 samples past sample 2049). n consecutive numbers have a sum of squares of
+    #(n^3 - n)/12 around their mean
+    table = pd.DataFrame({"study_id": "p1", "depth": "d1", "stim_contact": "stim2", "channel": "dbs_3_2",
+                          "time_ms": time_axis_ms(N, FS), "value": np.arange(N, dtype=float)})
+    means, sd = zscore_baselines(table)
+    assert means[A] == pytest.approx((25 + 2172)/2)
+    ss = (49**3 - 49)/12 + (245**3 - 245)/12
+    assert sd[("p1", "d1")] == pytest.approx(np.sqrt(ss/(48 + 244)))

@@ -3,6 +3,7 @@ latencies, peak-to-trough amplitudes, frequency, RMS and the coastline burst ind
 artifact peak (time 0, sample 98 of the post-processed waveform)."""
 import numpy as np
 from scipy.signal import butter, filtfilt, find_peaks
+import pandas as pd
 
 
 class UnmeasurableWaveform(ValueError):
@@ -445,3 +446,67 @@ def coastline_index(signal, times, t1=3, t2=20, noise_ms=7, end_ms=None):
     #what noise alone would add over this many steps comes off the total
     coastline_idx = step_sizes_sum - n_step_sizes * average_step_size_noise
     return coastline_idx
+
+
+def zscore_baselines(table, pre=(-2,-1), post_ms=5):
+    """
+    The baseline for z-scoring (Sarah's z-score, incrementingExperiment_pull_wave_parameters.m:346-370, changed to
+    option B from the Walker list, Q4): a zero for each channel and one ruler for each subject and depth.
+        z = (value - channel mean) / pooled SD          (apply_zscore does this step)
+    The baseline comes from stretches with no response: the pre window (pre[0] < t < pre[1] ms, both ends left out,
+    as hers) and the post window (end - post_ms < t <= end, as hers), where end is the subject's latest time anywhere
+    in the table.
+    - Channel mean: one per (study_id, depth, stim_contact, channel), the average of its pre window mean and its post
+      window mean. With no post samples it is the pre mean alone, and with no pre samples it is NaN, as in her code
+      (her mean skips a missing post mean, and her left join drops a group with no pre rows). A channel with no
+      samples in either window is left out.
+    - Pooled SD: one per (study_id, depth). Each window of each channel gives its sample variance (N-1, like her
+      std) around its own mean, and these are pooled, weighted by their degrees of freedom:
+          sqrt( sum((n - 1) x var) / sum(n - 1) )
+      A window with one sample has no variance and adds nothing. A channel with no pre samples still adds its post
+      window. NaN when no window at that depth has 2 or more samples.
+    Rows are grouped by those labels only, so every condition in the table shares one baseline (Garrett's choice,
+    2026-11-29: a pair-versus-single ratio then reflects the response, not each condition's own noise number).
+    Differences from her code (each is listed in notes_for_walker.md section 1):
+    - She pools every channel at a depth into one mean and one SD, so level differences between channels count as
+      noise (uh3021 depth 1 single pulses, her table: her SD 26 uV, this one 3.75 uV). Here each channel keeps its
+      own zero and only the spread inside each window counts.
+    - She averages the pre SD and the post SD. Here the variances are pooled, weighted by degrees of freedom.
+    - She z-scores one condition file at a time, so her end and her baseline are per condition. Here they are shared
+      by every condition in the table. A condition whose epochs end more than post_ms before the latest one adds no
+      post samples, and
+      a level difference between conditions of one channel counts as spread in its windows.
+    Known problem on real data (on the Walker list): in uh3021 depth 1 the 3 pairs made of the two other segments in
+    the stimulated contact's row (stim2 dbs_4_3, stim3 dbs_2_4, stim4 dbs_3_2) sit 70 to 137 uV away from 0 in the
+    pre window and near 0 in the post window, so their averaged zero is a level the signal never sits at.
+    Units: the value column's (mV in her tables, volts from preprocess_dbs). The SD is in the same units.
+    Input:
+    table: a pandas DataFrame in long form, one row per sample, with columns study_id, depth, stim_contact, channel,
+           time_ms and value. Other columns (e.g. condition) are ignored
+    pre: (start, end) of the pre window in ms, both ends left out
+    post_ms: the length of the post window in ms, ending at the subject's latest time
+    Returns: (channel_means, pooled_sd)
+    channel_means: a Series indexed by (study_id, depth, stim_contact, channel)
+    pooled_sd: a Series indexed by (study_id, depth)
+    """
+    #per channel pre-window noise
+    pre_window = table[(table["time_ms"] > pre[0]) & (table["time_ms"] < pre[1])]
+    pre_summary = pre_window.groupby(["study_id", "depth", "stim_contact", "channel"])['value'].agg(["mean", 'var', 'count'])
+    #per channel post window noise
+    end = table.groupby(["study_id"])["time_ms"].transform("max")
+    post_window = table[(table["time_ms"] > end-post_ms) & (table["time_ms"] <= end)]
+    post_summary = post_window.groupby(["study_id","depth","stim_contact","channel"])['value'].agg(["mean",'var','count'])
+    #one mean per channel and one SD per depth
+    #part a: each channels mean
+    #side by side: one row per channel, its pre and post window means as two columns (NaN where a window is missing)
+    both_means = pd.concat([pre_summary["mean"], post_summary["mean"]], axis=1, keys=["pre", "post"])
+    channel_means = both_means.mean(axis=1) #average the means that exist, as her code does (no post: pre alone)
+    channel_means[both_means["pre"].isna()] = np.nan #no pre-window samples: no baseline, as in her code
+    #part b: pooled SD per  depth
+    summary = pd.concat([pre_summary, post_summary]) #stacked: pre rows on top of post rows, same columns
+    summary['df'] = summary['count']-1
+    summary['ss'] = summary['var'] * summary['df']
+    totals = summary.groupby(level=['study_id', 'depth'])[['ss','df']].sum()
+    pooled_sd = np.sqrt(totals['ss']/totals['df'])
+    
+    return channel_means,pooled_sd
