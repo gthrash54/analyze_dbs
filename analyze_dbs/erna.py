@@ -572,3 +572,103 @@ def apply_zscore(table, baselines):
     #how many baseline SDs each sample sits from its channel's resting level
     final_table['value_z'] = (final_table['value'] - final_table['zero']) / final_table['ruler']
     return final_table
+
+
+# Sarah's 7 ERNA pairs (M:34-45, 327): the 6 horizontal pairs + c8 minus the c5-c6-c7 ring, as (a, b) = a - b.
+# Same list as preprocess_dbs/rereference.py:21, copied because analyze_dbs does not depend on preprocess_dbs
+ERNA_PAIRS = [(3, 2), (4, 3), (2, 4), (6, 5), (7, 6), (5, 7), (8, 567)]
+
+
+def select_erna_signals(table, targets, leads=('lead1','lead2')):
+    """
+    Keeps the ERNA channels and labels each row with its lead, its recording target and whether that lead was the one
+    being stimulated (Sarah's ERNA script, M:34-45 and M:327 for the pairs, M:253-259 for brain_rec_target, M:262-271
+    for lead_stim_flag).
+    Pairs kept: her 7, on each lead in leads: 3-2, 4-3, 2-4 (lower segment row), 6-5, 7-6, 5-7 (upper segment row)
+    and 8-567 (top ring minus the upper row's virtual ring). Every other channel is dropped.
+    Target: lead1 takes the study's target1 and lead2 its target2, from the targets table, as her code takes them from
+    UH3 participants.xlsx. UH dual-lead patients are STN on lead1 and GPi on lead2, but the single-lead patients
+    uh3002 and uh3019 have GPi on lead1 (clean_dbs case table), so the target can't be hard-coded from the lead.
+    Stimulating: True where the row's lead is the row's stim_lead, the lead whose pulses made that waveform.
+    Built for her increment blocks, where every waveform comes from one stimulated lead. A waveform with both leads
+    stimulated at once (e.g. a crosstalk or induction protocol) can't be described by one stim_lead, and rest rows
+    (no stimulation, so no stim_lead) are refused.
+    Channel names are preprocess_dbs's for both stages (stage 1 TDT and stage 2 BrainVision): lead1_c3-lead1_c2 =
+    c3 - c2. Her stage 1 names have the same sign. Her stage 2 (BrainVision) names have the opposite sign for the 6
+    horizontal pairs (2_3 = c2 - c3), so a comparison with her stage 2 outputs has to flip them.
+    Differences from her code:
+    - channel names are this pipeline's (lead1_c3-lead1_c2 for her dbs_3_2, lead1_c8-lead1_c567 for her dbs_8_567).
+      The sign is the same (first contact minus second). The lead comes from the channel name, hers from the file's
+      location field
+    - stimulating is True/False, not "stimulating"/"notstimulating", and it comes from a stim_lead column, not from
+      the increment (her lead_order: increment1 = lead1, increment2 = lead2). Which lead is stimulated is set once per
+      segment, where stim_lead is filled in (pipeline.segment_block), which keeps the open question of whether the
+      GPi lead is always the stimulated one in second-lead increments (notes_for_walker.md) out of this function
+    - target values are lowercased (stn, gpi), as in her tables, whatever case the targets table uses
+    - rows from the lead that is not being stimulated are kept, with stimulating False. Her code keeps them only for
+      second-lead increments (her t=1 stn loop keeps "stimulating" rows only). Callers filter
+    - which studies and blocks go in is the caller's choice. Hers reads only the subjects flagged use_stn_increment or
+      use_gpi_increment in her participants sheet
+    - rows with a missing value are kept. Hers drops missing values when it stacks the channels (M:239-241)
+    - ERNA rows from more than one lead in a non-UH study raise (Garrett's rule: only UH studies are analysed with two
+      leads). Only the kept rows count, so leads=("lead1",) on a non-UH table with lead2 channels passes. Her code only
+      sees UH patients
+    - a row with no study_id, no target (its study is not in targets, or its lead has no or a blank target there) or
+      no valid stim_lead raises, instead of getting a missing target or a silent stimulating False
+    Not checked here: whether a lead was in the brain. clean_dbs marks a lead that was never implanted (single-lead
+    cases), but not one implanted later in the same surgery: in UH dual-lead surgeries lead2 is not in place during
+    increment1 (1 lead in place), and its channels are not marked do-not-use. pipeline.segment_block has to drop them
+    (from leads_in_place in the clean_dbs block table). A lead2 row that gets here is labelled as a GPi recording.
+    Input:
+    table: a pandas DataFrame, any number of rows per channel (e.g. one per sample), with columns study_id (UH studies
+           start with lowercase "uh", as clean_dbs writes them), channel (this pipeline's bipolar names) and stim_lead
+           ("lead1" or "lead2", the lead stimulated for that row's waveform). Other columns are kept as they are
+    targets: a pandas DataFrame with one row per study and columns study_id, target1 and target2, e.g. the clean_dbs
+             case table (_cases/cases.csv). target2 can be empty for single-lead studies
+    leads: the leads to keep, e.g. ("lead1",) for lead 1 only. One lead as a plain string ("lead1") also works
+    Returns: a new table with only the ERNA-pair rows, in their original order and with their original index, every
+    input column, plus lead ("lead1"/"lead2"), target (e.g. "stn") and stimulating (True/False). Columns of those names
+    already in the table are replaced. A table with no ERNA-pair channel (e.g. her dbs_3_2 names) gives an empty
+    table. The input is left unchanged
+    Raises a ValueError when a kept row has no study_id, when a non-UH study has kept rows from more than one lead,
+    when a kept row has no target, when a kept row's stim_lead isn't "lead1" or "lead2", or (from pandas) when targets
+    lists a study twice or the table already has a target1 or target2 column. A KeyError when table or targets is
+    missing a column named above.
+    """
+    #a plain string would be looped over letter by letter ("l", "e", ...) and match no channel
+    if isinstance(leads, str):
+        leads = (leads,)
+    names = [f'{lead}_c{a}-{lead}_c{b}'for lead in leads for a,b in ERNA_PAIRS]
+    #copy: new columns go on this table, not on a view of the caller's (pandas 2 warns otherwise)
+    erna_signals = table[table['channel'].isin(names)].copy()
+    erna_signals['lead'] = erna_signals['channel'].str.split('_').str[0] #"lead1_c3-lead1_c2" -> "lead1"
+    #fails loudly: a row with no study can't be given a target (pandas would even match it to a blank study in targets)
+    if erna_signals['study_id'].isna().any():
+        raise ValueError('some ERNA rows have no study_id')
+    is_uh = erna_signals['study_id'].str.startswith('uh')
+    #fails loudly: two leads outside UH would mean a mislabelled table (e.g. two studies under one study_id)
+    #observed=True: only the studies in the table, if study_id is categorical
+    n_leads = erna_signals.groupby('study_id', observed=True)['lead'].transform('nunique')
+    bad = (n_leads > 1) & (~is_uh) #from my knowledge only uh is dual lead
+    if bad.any():
+        raise ValueError(f'more than one lead in non-UH studies {list(erna_signals.loc[bad, "study_id"].unique())}. Only UH patients have two leads.')
+    #each row gets its study's target1 and target2, then keeps the one for its own lead. validate fails loudly if a
+    #study is in targets twice, which would copy its rows. astype(object): two categorical target columns with
+    #different categories can't be mixed by where
+    erna_signals = erna_signals.join(targets.set_index('study_id')[['target1', 'target2']].astype(object),
+                                     on='study_id', validate='many_to_one')
+    erna_signals['target'] = erna_signals['target1'].where(erna_signals['lead'] == 'lead1', erna_signals['target2'])
+    erna_signals = erna_signals.drop(columns=['target1', 'target2'])
+    #fails loudly: a study missing from targets, or a lead the targets table says the study doesn't have (missing or
+    #blank, as an empty CSV cell can be read either way)
+    no_target = erna_signals['target'].isna() | (erna_signals['target'].astype(str).str.strip() == '')
+    if no_target.any():
+        missing = sorted(set(zip(erna_signals.loc[no_target, 'study_id'], erna_signals.loc[no_target, 'lead'])))
+        raise ValueError(f'no target in targets for these (study_id, lead): {missing}')
+    erna_signals['target'] = erna_signals['target'].str.lower() #her tables say stn and gpi
+    #fails loudly: a missing, blank or misspelled stim_lead ("Lead1") would otherwise compare as not stimulating
+    valid_stim = erna_signals['stim_lead'].isin(['lead1', 'lead2'])
+    if not valid_stim.all():
+        raise ValueError(f'stim_lead must be "lead1" or "lead2", got {list(erna_signals.loc[~valid_stim, "stim_lead"].unique())}')
+    erna_signals['stimulating'] = erna_signals['stim_lead'] == erna_signals['lead']
+    return erna_signals

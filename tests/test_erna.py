@@ -8,7 +8,7 @@ from scipy.signal import butter, filtfilt
 import analyze_dbs.erna as erna_module
 from analyze_dbs.erna import (UnmeasurableWaveform, _fixed_slots, coastline_index, erna_measures, erna_rms, filtered_erna_window, find_extrema,
                               lowpass_600, time_axis_ms, truncate_extrema, wave_parameters, zscore_baselines,
-                              apply_zscore)
+                              apply_zscore, select_erna_signals, ERNA_PAIRS)
 
 N = 2295 #a full stage 1 post-processed waveform at 48.8 kHz
 
@@ -1249,3 +1249,223 @@ def test_apply_zscore_raises_on_baselines_with_a_key_twice():
         apply_zscore(table, (pd.concat([means, means]), sd))
     with pytest.raises(ValueError):
         apply_zscore(table, (means, pd.concat([sd, sd])))
+
+
+#select_erna_signals
+
+#her 7 pairs on lead 1, written out by hand (M:34-45): first contact minus second
+LEAD1_ERNA = ["lead1_c3-lead1_c2", "lead1_c4-lead1_c3", "lead1_c2-lead1_c4", "lead1_c6-lead1_c5",
+              "lead1_c7-lead1_c6", "lead1_c5-lead1_c7", "lead1_c8-lead1_c567"]
+#made-up case table in clean_dbs's spelling. uh3019 is single-lead GPi, as in the real case table
+TARGETS = pd.DataFrame({"study_id": ["uh3021", "uh3019", "ug3003", "ug9001"],
+                        "implant": ["dual", "single", "single", "single"],
+                        "target1": ["STN", "GPi", "GPi", "STN"],
+                        "target2": ["GPi", None, None, None]})
+
+
+def rows(study_id, channels, stim_lead="lead1", **extra):
+    """One made-up row per channel, values 0, 1, 2, ..."""
+    columns = {"study_id": study_id, "channel": channels, "stim_lead": stim_lead,
+               "value": np.arange(len(channels), dtype=float)}
+    columns.update(extra)
+    return pd.DataFrame(columns)
+
+
+def test_select_erna_signals_keeps_her_7_pairs_and_drops_the_rest():
+    others = ["lead1_c5-lead1_c2", #vertical pair
+              "lead1_c3-lead1_c1", #against c1
+              "lead1_c2-lead1_c3", #3-2 with the sign flipped
+              "lead1_c567-lead1_c8", #8-567 with the sign flipped
+              "lead1_c234-lead1_c1", #another ring pair
+              "dbs_3_2", #her name for 3-2
+              "ecog_a2-ecog_a1"]
+    out = select_erna_signals(rows("uh3021", others + LEAD1_ERNA), TARGETS)
+    assert out["channel"].tolist() == LEAD1_ERNA
+
+
+def test_select_erna_signals_keeps_the_7_pairs_on_both_leads():
+    lead2 = [name.replace("lead1", "lead2") for name in LEAD1_ERNA]
+    others = ["lead2_c8-lead2_c1", "lead2_c5-lead2_c2", "lead2_c234-lead2_c1",
+              "lead1_c3-lead2_c2"] #across the two leads: not one of hers
+    out = select_erna_signals(rows("uh3021", others + LEAD1_ERNA + lead2), TARGETS)
+    assert out["channel"].tolist() == LEAD1_ERNA + lead2
+    assert out["lead"].tolist() == ["lead1"]*7 + ["lead2"]*7
+
+
+def test_erna_pairs_match_preprocess_dbs():
+    #the names here have to match the channels preprocess_dbs makes. Runs where preprocess_dbs is installed
+    rereference = pytest.importorskip("preprocess_dbs.rereference")
+    assert ERNA_PAIRS == rereference.erna_pairs
+    anode, cathode = rereference.bipolar_names("lead1_c", rereference.erna_pairs)
+    assert [f"{a}-{c}" for a, c in zip(anode, cathode)] == LEAD1_ERNA
+
+
+def test_select_erna_signals_lead1_takes_target1_and_lead2_target2():
+    out = select_erna_signals(rows("uh3021", ["lead1_c3-lead1_c2", "lead2_c3-lead2_c2"]), TARGETS)
+    assert out["target"].tolist() == ["stn", "gpi"]
+
+
+def test_select_erna_signals_single_lead_gpi_patient_is_gpi_on_lead1():
+    #the case a lead1 = STN rule gets wrong
+    out = select_erna_signals(rows("uh3019", ["lead1_c3-lead1_c2"]), TARGETS)
+    assert out["target"].tolist() == ["gpi"]
+
+
+def test_select_erna_signals_targets_are_lowercased_as_in_her_tables():
+    out = select_erna_signals(rows("uh3021", ["lead1_c3-lead1_c2"]), TARGETS)
+    assert out["target"].tolist() == ["stn"]
+
+
+def test_select_erna_signals_stimulating_follows_the_stim_lead():
+    channels = ["lead1_c3-lead1_c2", "lead2_c3-lead2_c2"]
+    first = select_erna_signals(rows("uh3021", channels, stim_lead="lead1"), TARGETS)
+    second = select_erna_signals(rows("uh3021", channels, stim_lead="lead2"), TARGETS)
+    assert first["stimulating"].tolist() == [True, False]
+    assert second["stimulating"].tolist() == [False, True]
+
+
+def test_select_erna_signals_two_blocks_in_one_table_each_use_their_own_stim_lead():
+    channels = ["lead1_c3-lead1_c2", "lead2_c3-lead2_c2"]
+    table = pd.concat([rows("uh3021", channels, stim_lead="lead1", block="increment1_depth1"),
+                       rows("uh3021", channels, stim_lead="lead2", block="increment2_depth1")])
+    out = select_erna_signals(table, TARGETS)
+    assert out["block"].tolist() == ["increment1_depth1"]*2 + ["increment2_depth1"]*2
+    assert out["stimulating"].tolist() == [True, False, False, True]
+
+
+def test_select_erna_signals_leads_picks_which_leads_to_keep():
+    table = rows("uh3021", ["lead1_c3-lead1_c2", "lead2_c3-lead2_c2"])
+    assert select_erna_signals(table, TARGETS, leads=("lead2",))["channel"].tolist() == ["lead2_c3-lead2_c2"]
+    assert select_erna_signals(table, TARGETS, leads=["lead1"])["channel"].tolist() == ["lead1_c3-lead1_c2"]
+
+
+def test_select_erna_signals_one_lead_as_a_plain_string():
+    #a string looped over letter by letter would match nothing
+    table = rows("uh3021", ["lead1_c3-lead1_c2", "lead2_c3-lead2_c2"])
+    assert select_erna_signals(table, TARGETS, leads="lead2")["channel"].tolist() == ["lead2_c3-lead2_c2"]
+
+
+def test_select_erna_signals_raises_on_two_leads_outside_uh():
+    #ug3003 given a target2 here, so only the two-lead rule can raise (not the missing-target check)
+    targets = TARGETS.assign(target2=["GPi", None, "STN", None])
+    with pytest.raises(ValueError, match="more than one lead in non-UH studies \\['ug3003'\\]"):
+        select_erna_signals(rows("ug3003", ["lead1_c3-lead1_c2", "lead2_c3-lead2_c2"]), targets)
+
+
+def test_select_erna_signals_two_lead_rule_counts_only_the_kept_leads():
+    #leads=("lead1",) on a non-UH table with lead2 channels: only one lead is included, so it passes
+    targets = TARGETS.assign(target2=["GPi", None, "STN", None])
+    out = select_erna_signals(rows("ug3003", ["lead1_c3-lead1_c2", "lead2_c3-lead2_c2"]), targets, leads=("lead1",))
+    assert out["channel"].tolist() == ["lead1_c3-lead1_c2"]
+
+
+def test_select_erna_signals_two_non_uh_studies_with_one_lead_each_pass():
+    #the lead count is per study: lead1 in one study and lead2 in another is not two leads
+    table = pd.concat([rows("ug3003", ["lead1_c3-lead1_c2"]), rows("ug9001", ["lead2_c3-lead2_c2"], stim_lead="lead2")])
+    targets = TARGETS.assign(target2=["GPi", None, None, "STN"])
+    out = select_erna_signals(table, targets)
+    assert out["target"].tolist() == ["gpi", "stn"]
+
+
+def test_select_erna_signals_non_uh_single_lead_takes_its_target():
+    out = select_erna_signals(rows("ug3003", ["lead1_c3-lead1_c2"]), TARGETS)
+    assert out["target"].tolist() == ["gpi"]
+    assert out["stimulating"].tolist() == [True]
+
+
+def test_select_erna_signals_raises_on_a_study_missing_from_targets():
+    with pytest.raises(ValueError, match="uh3099"):
+        select_erna_signals(rows("uh3099", ["lead1_c3-lead1_c2"]), TARGETS)
+
+
+def test_select_erna_signals_raises_on_a_lead_the_study_has_no_target_for():
+    #lead2 rows from a single-lead patient: a floating headstage, not a GPi recording
+    with pytest.raises(ValueError, match="lead2"):
+        select_erna_signals(rows("uh3019", ["lead1_c3-lead1_c2", "lead2_c3-lead2_c2"]), TARGETS)
+
+
+def test_select_erna_signals_raises_on_a_missing_study_id():
+    with pytest.raises(ValueError, match="study_id"):
+        select_erna_signals(rows(["uh3021", None], ["lead1_c3-lead1_c2", "lead1_c4-lead1_c3"]), TARGETS)
+
+
+def test_select_erna_signals_a_missing_study_id_is_not_matched_to_a_blank_study_in_targets():
+    #pandas would join a missing key to a missing key and hand the row that study's target
+    targets = pd.concat([TARGETS, pd.DataFrame({"study_id": [None], "target1": ["STN"], "target2": [None]})])
+    with pytest.raises(ValueError, match="study_id"):
+        select_erna_signals(rows([None], ["lead1_c3-lead1_c2"]), targets)
+
+
+def test_select_erna_signals_raises_on_a_blank_target():
+    #an empty CSV cell read as "" rather than missing
+    targets = TARGETS.assign(target2=["GPi", "", "", ""])
+    with pytest.raises(ValueError, match="uh3019"):
+        select_erna_signals(rows("uh3019", ["lead1_c3-lead1_c2", "lead2_c3-lead2_c2"]), targets)
+
+
+def test_select_erna_signals_raises_on_a_missing_stim_lead():
+    #it would otherwise compare as not stimulating
+    with pytest.raises(ValueError, match="stim_lead"):
+        select_erna_signals(rows("uh3021", ["lead1_c3-lead1_c2", "lead1_c4-lead1_c3"], stim_lead=["lead1", None]),
+                            TARGETS)
+
+
+@pytest.mark.parametrize("stim_lead", ["Lead1", "", "lead 1", "stim2"])
+def test_select_erna_signals_raises_on_a_blank_or_misspelled_stim_lead(stim_lead):
+    with pytest.raises(ValueError, match="stim_lead"):
+        select_erna_signals(rows("uh3021", ["lead1_c3-lead1_c2"], stim_lead=stim_lead), TARGETS)
+
+
+def test_select_erna_signals_raises_on_a_stim_lead_missing_in_a_nullable_string_column():
+    #pandas' nullable strings compare a missing value as missing, not False
+    stim_lead = pd.array(["lead1", pd.NA], dtype="string")
+    with pytest.raises(ValueError, match="stim_lead"):
+        select_erna_signals(rows("uh3021", ["lead1_c3-lead1_c2", "lead1_c4-lead1_c3"], stim_lead=stim_lead), TARGETS)
+
+
+def test_select_erna_signals_raises_on_a_study_listed_twice_in_targets():
+    with pytest.raises(ValueError):
+        select_erna_signals(rows("uh3021", ["lead1_c3-lead1_c2"]), pd.concat([TARGETS, TARGETS]))
+
+
+def test_select_erna_signals_keeps_columns_index_and_order_and_leaves_the_input_alone():
+    table = rows("uh3021", ["lead2_c3-lead2_c2", "lead1_c5-lead1_c2", "lead1_c3-lead1_c2"], depth="depth1",
+                 stim_contact="stim3").set_index(pd.Index([30, 20, 10]))
+    before = table.copy()
+    out = select_erna_signals(table, TARGETS)
+    pd.testing.assert_frame_equal(table, before)
+    assert out.index.tolist() == [30, 10]
+    assert out["value"].tolist() == [0.0, 2.0]
+    assert out.columns.tolist() == ["study_id", "channel", "stim_lead", "value", "depth", "stim_contact", "lead",
+                                    "target", "stimulating"]
+
+
+def test_select_erna_signals_does_not_bring_in_other_case_table_columns():
+    out = select_erna_signals(rows("uh3021", ["lead1_c3-lead1_c2"]), TARGETS)
+    assert "implant" not in out.columns and "target1" not in out.columns and "target2" not in out.columns
+
+
+def test_select_erna_signals_replaces_old_label_columns():
+    table = rows("uh3021", ["lead1_c3-lead1_c2"], lead="x", target="x", stimulating="x")
+    out = select_erna_signals(table, TARGETS)
+    assert out[["lead", "target", "stimulating"]].values.tolist() == [["lead1", "stn", True]]
+
+
+def test_select_erna_signals_no_erna_channel_gives_an_empty_table():
+    out = select_erna_signals(rows("uh3021", ["dbs_3_2", "dbs_8_567"]), TARGETS)
+    assert out.empty
+
+
+def test_select_erna_signals_works_with_categorical_targets():
+    #target1 and target2 categorical with different categories
+    targets = TARGETS.astype({"target1": "category", "target2": "category"})
+    out = select_erna_signals(rows("uh3021", ["lead1_c3-lead1_c2", "lead2_c3-lead2_c2"]), targets)
+    assert out["target"].tolist() == ["stn", "gpi"]
+
+
+def test_select_erna_signals_works_with_categorical_columns():
+    table = rows("uh3021", ["lead1_c3-lead1_c2", "lead2_c3-lead2_c2"]).astype(
+        {"study_id": "category", "channel": "category", "stim_lead": "category"})
+    out = select_erna_signals(table, TARGETS)
+    assert out["target"].tolist() == ["stn", "gpi"]
+    assert out["stimulating"].tolist() == [True, False]
