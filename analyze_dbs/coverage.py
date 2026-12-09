@@ -4,7 +4,8 @@ preprocess_dbs picks for it, what a run gives today, which real recordings have 
 
 It is the record behind every pull request's "Cohorts" section (cohorts_markdown) and every checker brief, and it
 states the code's behaviour, not the plan's: preprocess_dbs/tests/test_coverage.py holds each row's profile to what
-check.choose_profile picks, and its code to whether that profile's path is written (E114) or there is none (E111).
+check.choose_profile picks, and its code to whether that profile's path is written ("" when it is, E114 when not) or
+there is none (E111).
 The outcome is for a file whose streams pass check_block's stream check; one that fails it is refused first (E113).
 Change a row when a unit changes what a family gets.
 
@@ -34,10 +35,12 @@ COVERAGE = [
     {"family": "Cortical stimulation runs", "cohorts": ("motif", "dlpfc"), "stage": "",
      "motif_disposition": "candidate stimulation",
      "stim": "BrainVision, one marker per pulse, all unconfirmed; theta-burst triplets, 30-pulse trains, pairs",
-     "profile": "cortical", "code": "E114",
-     "outcome": "waiting: refused block file with E114 until the cortical path is written",
-     "real_run": "checked only: 60 stimulation runs reach E114",
-     "planned": "Phase M (stim audit, train labels, cortical path), all 76 stimulation recordings"},
+     "profile": "cortical", "code": "",
+     "outcome": "probe path (PROVISIONAL, Garrett's MOTIF rule): each triplet's third pulse averaged around the "
+                "artifact peak, not-de-artifacted post-processing, measures on every DBS pair; refused E117 when the "
+                "pulse audit fails (a marker with no artifact or an artifact with no marker)",
+     "real_run": "all 60 stimulation runs: 52 done (48 at 50 kHz, 4 at 10 kHz), 8 refused E117; check agrees on all",
+     "planned": "M4-M7: case-row format, suspect contacts, MOTIF measure profile and cohort rows, cohort sweep"},
     {"family": "Cortical runs without stimulation", "cohorts": ("motif", "dlpfc"), "stage": "",
      "motif_disposition": "candidate baseline",
      "stim": "none, or withheld or unlisted in motif_runs.csv",
