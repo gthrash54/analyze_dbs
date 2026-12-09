@@ -1,5 +1,5 @@
 """
-Reads the block files preprocess_dbs writes, one per block (its block_file module holds the layout, version 1).
+Reads the block files preprocess_dbs writes, one per block (its block_file module holds the layout, version 2).
 
 This is analyze_dbs's own copy of preprocess_dbs.block_file.read_block, so neither package imports the other for
 files. tests/test_blocks.py checks that both readers give the same answer on a file preprocess_dbs wrote (the contract
@@ -13,7 +13,7 @@ import h5py
 import numpy as np
 
 #the block file layout version this reader knows (preprocess_dbs.block_file.BLOCK_FILE_VERSION)
-BLOCK_FILE_VERSION = 1
+BLOCK_FILE_VERSION = 2
 
 
 def _text(value) -> str:
@@ -29,8 +29,9 @@ def read_block(path) -> dict:
     Reads a block file preprocess_dbs wrote (preprocess_dbs.block_file.write_block; layout in that module's docstring)
     Input: path: a block file
     Returns: {
-        "version": 1, "status", "code" ("" when none), "reason",
-        "provenance": {pipeline, pipeline_version, profile, settings (dict), crop_ms (None = her current rule),
+        "version": 2, "status", "code" ("" when none), "reason",
+        "provenance": {pipeline, pipeline_version, commit, release, config_hash, profile, settings (dict),
+                       crop_ms (None = her current rule),
                        input_file, input_clean_version},
         "block": {study_id, block, stage, depth, increment, stim_lead, lead_model} (the ones written),
         "segments": {stim: {"counts": {output: {condition: (labelled, averaged)}},
@@ -58,6 +59,8 @@ def read_block(path) -> dict:
         out = {"version": int(version), "status": _text(a["status"]), "code": _text(a["code"]),
                "reason": _text(a["reason"]),
                "provenance": {"pipeline": _text(a["pipeline"]), "pipeline_version": _text(a["pipeline_version"]),
+                              "commit": _text(a["commit"]), "release": _text(a["release"]),
+                              "config_hash": _text(a["config_hash"]),
                               "profile": _text(a["profile"]), "settings": json.loads(_text(a["settings"])),
                               "crop_ms": None if math.isnan(crop) else crop, "input_file": _text(a["input_file"]),
                               "input_clean_version": int(a["input_clean_version"])},
