@@ -1,0 +1,203 @@
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from analyze_dbs import erna
+from analyze_dbs.merge import KEYS, block_summary, merge_blocks
+
+block_file = pytest.importorskip("preprocess_dbs.block_file") #the block files are written by preprocess_dbs
+
+FS = 48828.125
+T0 = 98 #the sample at time 0 (2 ms in)
+SETTINGS = {"measure_branches": ["deartifacted", "not_deartifacted"], "max_peaks": 8, "measure_window_ms": [3.0, 20.0],
+            "zscore_pre_ms": [-2, -1], "zscore_post_ms": 5, "zscore_baseline_condition": "single"}
+ERNA_A, ERNA_B, OTHER = "lead1_c3-lead1_c2", "lead1_c4-lead1_c3", "lead1_c2-lead1_c1"
+
+
+def _signal(n, level, noise, amplitude, seed):
+    #a level, white noise everywhere, and a damped 1 kHz ERNA from 3 ms
+    rng = np.random.default_rng(seed)
+    t = (np.arange(n) - T0) / FS * 1000
+    erna_wave = amplitude * np.exp(-(t - 3) / 6) * np.sin(2 * np.pi * (t - 3) / 1.0) * (t >= 3)
+    return level + noise * rng.standard_normal(n) + erna_wave
+
+
+LEAD2 = "lead2_c3-lead2_c2"
+
+
+def _evoked(n, levels, seed, amplitude=50e-6, lead2_noise=None):
+    names = [ERNA_A, ERNA_B, OTHER]
+    data = [_signal(n, level, 2e-6, amplitude, seed + i) for i, level in enumerate(levels)]
+    if lead2_noise is not None: #a second lead's ERNA pair, with its own noise level
+        names.append(LEAD2)
+        data.append(_signal(n, 0.0, lead2_noise, amplitude, seed + 7))
+    return SimpleNamespace(ch_names=names, data=np.vstack(data), tmin=-T0 / FS, info={"sfreq": FS}, nave=20)
+
+
+def _result(block, increment, single_n=2500, seed=0, settings=SETTINGS, status="done", branch_status="ok",
+            lead2_noise=None, other_n=None):
+    conditions = {"single": _evoked(single_n, (10e-6, -5e-6, 0.0), seed, lead2_noise=lead2_noise),
+                  "pp1.8": _evoked(2300, (10e-6, -5e-6, 0.0), seed + 10, amplitude=30e-6, lead2_noise=lead2_noise)}
+    other = {"single": _evoked(other_n or single_n, (10e-6, -5e-6, 0.0), seed + 20, lead2_noise=lead2_noise)}
+    cleaned = {"deartifacted": conditions, "not_deartifacted": other,
+               "status": {"deartifacted": "ok", "not_deartifacted": branch_status}}
+    depth = block.split("_")[1]
+    return {"status": status, "code": None if status == "done" else "E107", "reason": "",
+            "block": {"study_id": "uh9001", "block": block, "stage": "stage1", "depth": depth, "increment": increment,
+                      "stim_lead": f"lead{increment}", "lead_model": "boston_cartesia_8", "target1": "STN",
+                      "target2": "GPi"},
+            "segments": {"stim2": {"counts": {}, "saturated": {}, "cleaned": {"dbs_bipolar": cleaned}}},
+            "run": {"profile": "stage1", "crop_ms": None, "input_file": f"{block}.h5", "input_clean_version": 7,
+                    "settings": json.dumps(settings)}}
+
+
+def _write(tmp_path, *results):
+    return [block_file.write_block(r, tmp_path / f"{r['block']['block']}.h5") for r in results]
+
+
+@pytest.fixture
+def paths(tmp_path):
+    return _write(tmp_path, _result("increment1_depth1", 1, seed=0), _result("increment1_depth2", 1, single_n=2700,
+                                                                                 seed=100))
+
+
+def test_rows_labels_and_units(paths):
+    merged = merge_blocks(paths)
+    m = merged["measures"]
+    #2 blocks: deartifacted single + pp1.8, not_deartifacted single, 2 ERNA channels each (the third isn't ERNA), V and z
+    assert len(m) == 2 * 3 * 2 * 2 and set(m["channel"]) == {ERNA_A, ERNA_B}
+    assert set(m["units"]) == {"V", "z"} and (m["target"] == "stn").all() and m["stimulating"].all()
+    assert list(m[KEYS + ["units"]].itertuples(index=False)) == sorted(m[KEYS + ["units"]].itertuples(index=False))
+    assert merged["skipped"].empty
+
+
+def test_the_ruler_is_the_pooled_single_pulse_sd_and_z_measures_scale_with_it(paths):
+    merged = merge_blocks(paths)
+    #by hand, for increment1 depth1, deartifacted: each ERNA channel's pre window (-2, -1) ms and post window (the
+    #subject's last 5 ms of single pulses), sample variances pooled by degrees of freedom
+    end = (2700 - 1 - T0) / FS * 1000 #the subject's longest single (depth2) sets the post window's end
+    data = block_file.read_block(paths[0])["segments"]["stim2"]["outputs"]["dbs_bipolar"]["deartifacted"]
+    single = data["conditions"]["single"]
+    t = single["times"] * 1000
+    ss = df = 0.0
+    for row in single["data"][:2]:
+        for window in ((t > -2) & (t < -1), (t > end - 5) & (t <= end)):
+            x = row[window]
+            if len(x) > 1:
+                ss += x.var(ddof=1) * (len(x) - 1)
+                df += len(x) - 1
+    ruler = np.sqrt(ss / df)
+    b = merged["baselines"]
+    got = b[(b["depth"] == "increment1_depth1_lead1") & (b["branch"] == "deartifacted")]["ruler"].unique()
+    assert got == pytest.approx([ruler])
+    #the coastline index and the peak amplitudes don't depend on the zero: in z units they are the raw ones / ruler
+    m = merged["measures"]
+    keys = (m["block"] == "increment1_depth1") & (m["branch"] == "deartifacted") & (m["condition"] == "pp1.8")
+    raw, z = m[keys & (m["units"] == "V")], m[keys & (m["units"] == "z")]
+    np.testing.assert_allclose(z["coastline"].to_numpy(), raw["coastline"].to_numpy() / ruler, rtol=1e-9)
+    np.testing.assert_allclose(z["amplitudes_1"].to_numpy(), raw["amplitudes_1"].to_numpy() / ruler, rtol=1e-9)
+    np.testing.assert_allclose(z["latencies_1"].to_numpy(), raw["latencies_1"].to_numpy())
+
+
+def test_coastline_end_is_the_subjects_latest_time_per_condition(paths):
+    merged = merge_blocks(paths)
+    e = merged["end_ms"].set_index(["branch", "condition"])["end_ms"]
+    assert e[("deartifacted", "single")] == pytest.approx((2700 - 1 - T0) / FS * 1000)
+    assert e[("deartifacted", "pp1.8")] == pytest.approx((2300 - 1 - T0) / FS * 1000)
+    #the shorter block's single is measured with the noise window ending at the longer one's end
+    block = block_file.read_block(paths[0])["segments"]["stim2"]["outputs"]["dbs_bipolar"]["deartifacted"]
+    single = block["conditions"]["single"]
+    expected = erna.coastline_index(single["data"][0], single["times"] * 1000, end_ms=e[("deartifacted", "single")])
+    m = merged["measures"]
+    row = m[(m["block"] == "increment1_depth1") & (m["branch"] == "deartifacted") & (m["condition"] == "single")
+            & (m["channel"] == ERNA_A) & (m["units"] == "V")]
+    assert row["coastline"].iloc[0] == pytest.approx(expected)
+
+
+def test_the_order_of_the_paths_does_not_matter(paths):
+    a, b = merge_blocks(paths), merge_blocks(list(reversed(paths)))
+    for name in ("measures", "baselines", "end_ms"):
+        pd.testing.assert_frame_equal(a[name], b[name])
+
+
+def test_each_lead_in_each_increment_is_its_own_baseline_table(tmp_path):
+    #her z-score tables are one per target and stimulating status: one recording lead in one increment
+    paths = _write(tmp_path, _result("increment1_depth1", 1, seed=0),
+                   _result("increment2_depth1", 2, seed=50, single_n=2900, lead2_noise=20e-6))
+    merged = merge_blocks(paths)
+    b = merged["baselines"][merged["baselines"]["branch"] == "deartifacted"]
+    assert set(b["depth"]) == {"increment1_depth1_lead1", "increment2_depth1_lead1", "increment2_depth1_lead2"}
+    rulers = b.groupby("depth")["ruler"].first()
+    #lead2's pair is ten times noisier: pooled with lead1 its ruler would sit between the two
+    assert rulers["increment2_depth1_lead2"] > 5 * rulers["increment2_depth1_lead1"]
+    #increment1's post window ends at its own latest single (2500 samples), not increment2's (2900): by hand
+    single = block_file.read_block(paths[0])["segments"]["stim2"]["outputs"]["dbs_bipolar"]["deartifacted"]
+    single = single["conditions"]["single"]
+    t, end = single["times"] * 1000, (2500 - 1 - T0) / FS * 1000
+    ss = df = 0.0
+    for row in single["data"][:2]:
+        for window in ((t > -2) & (t < -1), (t > end - 5) & (t <= end)):
+            ss += row[window].var(ddof=1) * (window.sum() - 1)
+            df += window.sum() - 1
+    assert rulers["increment1_depth1_lead1"] == pytest.approx(np.sqrt(ss / df))
+    m = merged["measures"]
+    #increment2 stimulates lead2: its lead2 rows are the stimulating lead, its lead1 rows aren't
+    inc2 = m[m["increment"] == 2]
+    assert inc2[inc2["lead"] == "lead2"]["stimulating"].all() and not inc2[inc2["lead"] == "lead1"]["stimulating"].any()
+
+
+def test_what_is_not_merged_is_listed(tmp_path):
+    refused = _result("increment1_depth3", 1, status="refused")
+    #a failed branch whose waveforms are longer than every measured one
+    unfinished = _result("increment1_depth1", 1, branch_status="[E501] no refractory pair", other_n=4000)
+    no_output = _result("increment1_depth2", 1)
+    no_output["segments"]["stim3"] = {"counts": {}, "saturated": {}, "cleaned": {}}
+    merged = merge_blocks(_write(tmp_path, refused, unfinished, no_output))
+    reasons = list(merged["skipped"]["reason"])
+    assert any(r.startswith("refused E107") for r in reasons)
+    assert "branch status: [E501] no refractory pair" in reasons
+    assert "no dbs_bipolar waveforms in this segment" in reasons
+    #the finished branch is still merged, and the failed one sets no coastline end time
+    assert set(merged["measures"]["branch"]) == {"deartifacted", "not_deartifacted"}
+    e = merged["end_ms"]
+    assert e[(e["branch"] == "not_deartifacted")]["end_ms"].max() == pytest.approx((2500 - 1 - T0) / FS * 1000)
+
+
+def test_a_branch_the_profile_does_not_measure_is_listed(tmp_path):
+    one = dict(SETTINGS, measure_branches=["deartifacted"])
+    merged = merge_blocks(_write(tmp_path, _result("increment1_depth1", 1, settings=one)))
+    assert set(merged["measures"]["branch"]) == {"deartifacted"}
+    assert list(merged["skipped"]["reason"]) == ["not a branch this profile measures"]
+
+
+def test_a_channel_with_no_baseline_says_so(tmp_path):
+    #lead2's pair appears in pp1.8 only: no single pulse, so no zero for it
+    result = _result("increment2_depth1", 2)
+    result["segments"]["stim2"]["cleaned"]["dbs_bipolar"]["deartifacted"]["pp1.8"] = _evoked(
+        2300, (10e-6, -5e-6, 0.0), 5, lead2_noise=2e-6)
+    m = merge_blocks(_write(tmp_path, result))["measures"]
+    z = m[(m["channel"] == LEAD2) & (m["units"] == "z")]
+    assert len(z) == 1 and z["reason"].iloc[0] == "z units: no single-pulse baseline for this lead and increment"
+
+
+def test_settings_must_be_chosen_and_agree(tmp_path):
+    other = dict(SETTINGS, max_peaks=4)
+    mixed = _write(tmp_path, _result("increment1_depth1", 1), _result("increment1_depth2", 1, settings=other))
+    with pytest.raises(ValueError, match="different measure settings"):
+        merge_blocks(mixed)
+    unchosen = _write(tmp_path, _result("increment1_depth4", 1, settings=dict(SETTINGS, zscore_post_ms="REQUIRED")))
+    with pytest.raises(ValueError, match="hasn't chosen zscore_post_ms"):
+        merge_blocks(unchosen)
+    window = _write(tmp_path, _result("increment1_depth5", 1, settings=dict(SETTINGS, measure_window_ms=[3, 15])))
+    with pytest.raises(ValueError, match="3 to 20 ms only"):
+        merge_blocks(window)
+
+
+def test_block_summary_reads_no_waveforms(paths):
+    s = block_summary(paths[0])
+    assert s["status"] == "done" and s["block"]["increment"] == 1
+    assert s["branches"] == {("stim2", "deartifacted"): "ok", ("stim2", "not_deartifacted"): "ok"}
+    assert s["end_ms"][("deartifacted", "pp1.8")] == pytest.approx((2300 - 1 - T0) / FS * 1000)

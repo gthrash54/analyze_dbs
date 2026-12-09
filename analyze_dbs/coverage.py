@@ -1,0 +1,84 @@
+"""
+The coverage table: for each family of recordings (how its stim is recorded), which cohorts belong to it, the profile
+preprocess_dbs picks for it, what a run gives today, which real recordings have been run, and what is planned.
+
+It is the record behind every pull request's "Cohorts" section (cohorts_markdown) and every checker brief, and it
+states the code's behaviour, not the plan's: preprocess_dbs/tests/test_coverage.py holds each row's profile to what
+check.choose_profile picks, and its code to whether that profile's path is written (E114) or there is none (E111).
+The outcome is for a file whose streams pass check_block's stream check; one that fails it is refused first (E113).
+Change a row when a unit changes what a family gets.
+
+Outcome codes are preprocess_dbs's: E111 NoProfile (no profile for the cohort or run), E114 ProfileNotBuilt (a
+profile fits, but its path isn't written yet).
+"""
+import pandas as pd
+
+COLUMNS = ["family", "cohorts", "stage", "stim", "profile", "outcome", "code", "real_run", "planned"]
+
+#one row per family; cohorts are the clean_dbs cohort codes (lower case). stage and motif_disposition say which
+#files of the cohort the row covers, so the test can ask choose_profile about them
+COVERAGE = [
+    {"family": "TDT increments", "cohorts": ("uh",), "stage": "stage1",
+     "stim": "a TDT store per pulse, with count and period, all confirmed",
+     "profile": "stage1", "code": "",
+     "outcome": "full path: done or partial, both artifact branches, block files; refused with a code where a case "
+                "rule fails (stim contacts not 2-3-4, case status not match, unknown lead model)",
+     "real_run": "uh3021 increment1_depth1",
+     "planned": "uh3021 increment2, uh3015, uh3010/uh3004 split blocks, uh3002, uh3006 once downloaded (U7-U9)"},
+    {"family": "Stage 2 externalized leads", "cohorts": ("uh",), "stage": "stage2",
+     "stim": "BrainVision, one marker per pulse (R15 or S15), count and period unknown; uh3005's 4 are TDT",
+     "profile": "stage2", "code": "E114",
+     "outcome": "waiting: refused block file with E114 until the stage 2 path is written",
+     "real_run": "none (no stage 2 recording cleaned here)",
+     "planned": "Phase D/E (bv.py), proven on uh3010 contact2 (R15), uh3004 or uh3003 (S15), uh3005 stage2_lead1 (TDT)"},
+    {"family": "Cortical stimulation runs", "cohorts": ("motif", "dlpfc"), "stage": "",
+     "motif_disposition": "candidate stimulation",
+     "stim": "BrainVision, one marker per pulse, all unconfirmed; theta-burst triplets, 30-pulse trains, pairs",
+     "profile": "cortical", "code": "E114",
+     "outcome": "waiting: refused block file with E114 until the cortical path is written",
+     "real_run": "checked only: 60 stimulation runs reach E114",
+     "planned": "Phase M (stim audit, train labels, cortical path), all 76 stimulation recordings"},
+    {"family": "Cortical runs without stimulation", "cohorts": ("motif", "dlpfc"), "stage": "",
+     "motif_disposition": "candidate baseline",
+     "stim": "none, or withheld or unlisted in motif_runs.csv",
+     "profile": None, "code": "E111",
+     "outcome": "refused: E111, no profile for the run",
+     "real_run": "checked only: 33 runs reach E111",
+     "planned": "stay refused (rest and baseline recordings have nothing to epoch)"},
+    {"family": "BrainVision singles, pairs, bursts, probes", "cohorts": ("ug", "bpp", "pp", "tm", "pr", "burst"),
+     "stage": "stage2",
+     "stim": "BrainVision, one marker per pulse, count and period unknown; confirmed by a rule mainly in uh and ug",
+     "profile": None, "code": "E111",
+     "outcome": "refused: E111, no profile for the cohort",
+     "real_run": "none",
+     "planned": "the stage 2 path where the stim audit passes and the groups can be named, otherwise a named status"},
+    {"family": "Single pulses by condition", "cohorts": ("mc", "chr", "sep", "ecog", "pns", "sensory", "sdc"),
+     "stage": "",
+     "stim": "isolated pulses; the condition is in a column or in the marker width",
+     "profile": None, "code": "E111",
+     "outcome": "refused: E111, no profile for the cohort",
+     "real_run": "none",
+     "planned": "a named protocol_not_supported status, with the profile fields written down"},
+    {"family": "No pulses, ramps, tasks", "cohorts": ("bv", "orbv", "or", "dys", "bi", "bb", "joy", "lfp"),
+     "stage": "",
+     "stim": "nothing to epoch on",
+     "profile": None, "code": "E111",
+     "outcome": "refused: E111, no profile for the cohort",
+     "real_run": "none",
+     "planned": "a named no_pulses or not_an_evoked_protocol status"},
+]
+
+
+def coverage_table() -> pd.DataFrame:
+    """The coverage table (COVERAGE) as a DataFrame, cohorts joined by ", " """
+    table = pd.DataFrame(COVERAGE)
+    table["cohorts"] = table["cohorts"].map(", ".join)
+    return table[COLUMNS]
+
+
+def cohorts_markdown() -> str:
+    """The table as Markdown, for a pull request's "Cohorts" section: family, cohorts, outcome today, real recordings"""
+    lines = ["| Family | Cohorts | Today | Real recordings run |", "|---|---|---|---|"]
+    for row in COVERAGE:
+        lines.append(f"| {row['family']} | {', '.join(row['cohorts'])} | {row['outcome']} | {row['real_run']} |")
+    return "\n".join(lines)
