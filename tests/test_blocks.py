@@ -61,7 +61,7 @@ def test_both_readers_agree_on_a_file_preprocess_dbs_wrote(tmp_path):
 def test_reader_refuses_another_version(tmp_path):
     with h5py.File(tmp_path / "b.h5", "w") as f:
         f.attrs["block_file_version"] = BLOCK_FILE_VERSION + 1
-    with pytest.raises(ValueError, match="knows 1 only"):
+    with pytest.raises(ValueError, match="knows 2 only"):
         read_block(tmp_path / "b.h5")
     with pytest.raises(FileNotFoundError):
         read_block(tmp_path / "missing.h5")
