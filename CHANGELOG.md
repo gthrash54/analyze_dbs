@@ -1,0 +1,20 @@
+# Changelog
+
+## 0.2.0 (stage 1 cohort tables)
+
+- `cohort`: the manifest from the block table and the cleaned files (`make_manifest`, with a disposition per row),
+  `collect_reports` and `write_retry_manifest` after a run, `qc_report` per stim contact and branch
+- `coverage`: which recording families have a profile, as a table and as markdown for pull requests
+- `merge.merge_blocks`: every block file's ERNA waveforms measured, with z-score baselines per (subject, stage,
+  branch, increment, recording lead) from single pulses (option B, provisional) and one coastline end time per
+  (subject, stage, branch, condition); every skip listed with its reason
+- `release`: the release tables in mV and z (`final_tables`) and `write_release`, which rebuilds byte-identical, with
+  a column dictionary and provenance (per block file checksum, commit, config hash, settings)
+- The release records the checkout's version (pyproject.toml) before any installed one
+
+Compared with the lab's uh3021 tables outside this repo: on her waveforms, the measures, the coastline index and
+her z-score (replayed outside the toolbox; the toolbox uses the provisional single-pulse baseline) reproduce hers.
+
+## 0.1.0
+
+The ERNA measures (`erna_measures`, peaks, RMS, coastline, z-score baselines) on post-processed waveforms.

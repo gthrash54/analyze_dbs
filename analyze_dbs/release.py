@@ -90,18 +90,40 @@ def final_tables(merged: dict) -> dict:
             "end_ms": merged["end_ms"].copy()}
 
 
+def _checkout_version(pyproject: Path):
+    #the version in a checkout's pyproject.toml when its [project] name is analyze_dbs, else None. tomllib where it
+    #exists (3.11+); on 3.10 a regex on the first version line under [project]
+    try:
+        text = pyproject.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    try:
+        import tomllib
+    except ImportError:
+        import re
+        project = re.search(r"^[ \t]*\[project\][ \t]*(?:#[^\n]*)?$(.*?)(?=^[ \t]*\[|\Z)", text, re.M | re.S)
+        if not project or not re.search(r"^\s*name\s*=\s*[\"']analyze_dbs[\"']", project.group(1), re.M):
+            return None
+        found = re.search(r"^\s*version\s*=\s*[\"']([^\"']+)[\"']", project.group(1), re.M)
+        return found.group(1) if found else None
+    try:
+        project = tomllib.loads(text).get("project", {})
+    except tomllib.TOMLDecodeError:
+        return None
+    return str(project["version"]) if project.get("name") == "analyze_dbs" and "version" in project else None
+
+
 def _analysis_code() -> dict:
     #analyze_dbs's own version and commit (the merge and the measures are its code)
     import subprocess
     from importlib.metadata import PackageNotFoundError, version
     repo = Path(__file__).resolve().parents[1]
-    try:
-        package = version("analyze_dbs")
-    except PackageNotFoundError: #not installed (on the path from its checkout): the checkout's pyproject.toml
-        import tomllib
+    #the checkout's pyproject.toml first (an old install's metadata could mask a bump), then the installed version
+    package = _checkout_version(repo / "pyproject.toml")
+    if not package:
         try:
-            package = tomllib.loads((repo / "pyproject.toml").read_text())["project"]["version"]
-        except (OSError, KeyError, tomllib.TOMLDecodeError):
+            package = version("analyze_dbs")
+        except PackageNotFoundError:
             package = ""
     try:
         top = subprocess.run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], capture_output=True, text=True,
