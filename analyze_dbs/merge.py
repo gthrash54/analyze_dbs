@@ -178,11 +178,19 @@ def merge_blocks(paths, output: str = "dbs_bipolar", echo=None) -> dict:
         "skipped": what wasn't merged and why: path, study_id, block, stim_contact, branch, reason (SKIPPED_COLUMNS)
         "end_ms": the coastline end time used per (study_id, stage, branch, condition)
     }
-    Raises ValueError when the blocks of one stage were run with different measure settings or a setting still to be
+    Raises ValueError when a block is given twice, when the blocks of one stage were run with different measure
+        settings or a setting still to be
         chosen (merge one run at a time), a measure window other than 3-20 ms, or when a subject's blocks disagree on
         its targets
     """
     summaries = [block_summary(p, output) for p in paths]
+    #one block once: a block listed twice (or two files of one block) would double its rows and its baseline weight
+    seen = {}
+    for s in summaries:
+        key = (s["block"].get("study_id", ""), s["block"].get("stage", ""), s["block"].get("block", ""))
+        if s["status"] in ("done", "partial") and key in seen:
+            raise ValueError(f"{key} is in {seen[key]} and {s['path']}: merge each block once")
+        seen.setdefault(key, s["path"])
     skipped = []
 
     def skip(s, reason, stim="", branch=""):
