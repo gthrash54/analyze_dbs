@@ -82,3 +82,39 @@ def test_a_block_given_twice_is_refused(merged_and_paths):
     _, paths = merged_and_paths
     with pytest.raises(ValueError, match="merge each block once"):
         merge_blocks([paths[0], paths[0]])
+
+
+def test_analysis_version_falls_back_to_the_checkout(monkeypatch):
+    #not installed (the lab machines run the checkout): the version comes from pyproject.toml
+    import importlib.metadata as metadata
+    import re
+    from pathlib import Path
+    from analyze_dbs import release
+
+    def missing(name):
+        raise metadata.PackageNotFoundError(name)
+    monkeypatch.setattr(metadata, "version", missing)
+    text = (Path(release.__file__).resolve().parents[1] / "pyproject.toml").read_text()
+    assert release._analysis_code()["version"] == re.search(r'^version = "([^"]+)"', text, re.M).group(1)
+
+
+@pytest.mark.parametrize("no_tomllib", [False, True])
+def test_checkout_version_reads_only_its_own_project(tmp_path, monkeypatch, no_tomllib):
+    #the checkout wins over installed metadata (an old install must not mask a bump); another project's file, a
+    #missing file or unreadable bytes give None; the Python 3.10 regex path reads the same answers
+    import sys
+    from importlib import metadata
+    from analyze_dbs import release as module
+    if no_tomllib:
+        monkeypatch.setitem(sys.modules, "tomllib", None)
+    toml = tmp_path / "pyproject.toml"
+    toml.write_text("[build-system]\nrequires = ['x']\n\n[project]  # here\nname = 'analyze_dbs'\nversion = '3.4.5'\n"
+                    "\n  [tool.other]\nversion = \"9.9.9\"\n")
+    assert module._checkout_version(toml) == "3.4.5"
+    toml.write_text("[project]\nname = \"other\"\nversion = \"1.0\"\n")
+    assert module._checkout_version(toml) is None
+    assert module._checkout_version(tmp_path / "missing.toml") is None
+    toml.write_bytes(b"\xff\xfe[project]")
+    assert module._checkout_version(toml) is None
+    monkeypatch.setattr(metadata, "version", lambda name: "0.0.1") #a stale install
+    assert module._analysis_code()["version"] != "0.0.1"
