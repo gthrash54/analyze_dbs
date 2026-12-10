@@ -37,3 +37,17 @@ One row per (block, condition, burst pulse, ERNA pair). `voices` says which voic
 `single_5` or `own_voice` (single_1 for lead 1, single_2 for lead 2). Which one is a choice still open. The module
 docstring (`analyze_dbs/crosstalk.py`) says what time 0 is for pairs and bursts, and which burst pulses have no
 measures.
+
+## Cortical-stimulation tables (MOTIF, DLPFC)
+
+```python
+from analyze_dbs import cortical
+
+cortical.write_tables(paths, "tables/cortical")                                   # cortical_erna_mV.csv
+cortical.cortical_measures(paths, outputs=("ecog_bipolar",))["measures"]          # the ECoG strip
+waves = cortical.cortical_waveforms(paths, channels=["lead1_c8-lead1_c1"])        # mV, for plots
+```
+
+One row per (run, output, channel): the average of every triplet's third pulse, time 0 at its artifact peak. Every
+DBS pair is measured (the lead isn't stimulated); `erna_pair` marks her 7. No z-scores: the baseline window isn't
+chosen.

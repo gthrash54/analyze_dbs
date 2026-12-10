@@ -8,6 +8,9 @@
   named (single_1, single_2, single_5 or own_voice; PROVISIONAL, the choice is open), one baseline group per lead of
   each block; a block given twice is refused
 - `crosstalk.crosstalk_waveforms`: the averaged waveforms as one long table in mV, for plots
+- `cortical`: the MOTIF/DLPFC tables (`cortical_measures`, `cortical_waveforms`, `write_tables` ->
+  `cortical_erna_mV.csv`), one row per (run, output, channel), every DBS pair with her 7 marked (`erna_pair`), the
+  ECoG outputs on request; raw units only (no z-scores until a baseline window is chosen)
 - `coverage`: a TDT crosstalk row
 
 ## 0.2.0 (stage 1 cohort tables)
