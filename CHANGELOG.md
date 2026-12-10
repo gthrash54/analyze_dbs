@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `stage2`: stage 2 tables: `stage2_index` (one row per stored average, written as stage2_index.csv) and
+  `stage2_waveforms` (long table in mV, filtered by condition, channel and run); no measures until the stage 2
+  window is chosen. Coverage row: stage 2 built
+
 - `crosstalk`: the measure table of UH stage 1 crosstalk block files (`crosstalk_measures`, `write_tables`), one row
   per (block, condition, burst pulse, ERNA pair) in volts, with `voices` and `lead_fires`; left-out pairs (NaN rows)
   are not measured; mV tables as the increment release (`crosstalk_erna_mV.csv`); z-scores when a `baseline` is

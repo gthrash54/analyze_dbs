@@ -40,10 +40,17 @@ COVERAGE = [
                 "until they get their own rules"},
     {"family": "Stage 2 externalized leads", "cohorts": ("uh",), "stage": "stage2",
      "stim": "BrainVision, one marker per pulse (R15 or S15), count and period unknown; uh3005's 4 are TDT",
-     "profile": "stage2", "code": "E114",
-     "outcome": "waiting: refused block file with E114 until the stage 2 path is written",
-     "real_run": "none (no stage 2 recording cleaned here)",
-     "planned": "Phase D/E (bv.py), proven on uh3010 contact2 (R15), uh3004 or uh3003 (S15), uh3005 stage2_lead1 (TDT)"},
+     "profile": "stage2", "code": "",
+     "outcome": "stage 2 path (Sarah's REF, PAR and DEA, stage2.py): runs labelled by her rules (bv.label_bv), each "
+                "usable run averaged and de-artifacted per stim contact; partial with no de-artifacted branch where "
+                "a run has no single pulse (the 2376-pulse protocol: Garrett's question); refused E108 where "
+                "blocks.csv doesn't give one stim contact per run, E202 where no run is the protocol (uh3003 "
+                "reversal, rest files); no measures until the stage 2 measure window is chosen",
+     "real_run": "E4, all 73 UH stage 2 copies (version 6): 41 done, 7 partial (6 with no single pulse, 1 with no "
+                 "artifact peak over her 1500 uV), 17 refused E106 (files of several runs with no blocks.csv row), 3 "
+                 "E108 (uh3003 reversal, an extra run, a lead the name doesn't give), 5 E202 (no pulses, uh3005's TDT "
+                 "runs); stage2_index.csv holds 48 runs",
+     "planned": "uh3005's 4 TDT stage 2 runs (another protocol); measures and z-scores once their windows are chosen"},
     {"family": "Cortical stimulation runs", "cohorts": ("motif", "dlpfc"), "stage": "",
      "motif_disposition": "candidate stimulation",
      "stim": "BrainVision, one marker per pulse, all unconfirmed; theta-burst triplets, 30-pulse trains, pairs",
