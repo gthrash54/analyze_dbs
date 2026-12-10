@@ -87,11 +87,11 @@ def _readable(paths):
         block = read_block(path)
         labels = block["block"]
         where = {"path": path, "study_id": labels.get("study_id", ""), "block": labels.get("block", "")}
-        if block["provenance"]["profile"] != PROFILE:
-            skipped.append({**where, "output": "", "reason": f"profile {block['provenance']['profile']!r}, not {PROFILE}"})
-            continue
         if block["status"] == "refused":
             skipped.append({**where, "output": "", "reason": f"refused {block['code']}: {block['reason']}"})
+            continue
+        if block["provenance"]["profile"] != PROFILE:
+            skipped.append({**where, "output": "", "reason": f"profile {block['provenance']['profile']!r}, not {PROFILE}"})
             continue
         key = (where["study_id"], where["block"])
         if key in seen:
