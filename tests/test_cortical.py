@@ -87,3 +87,44 @@ def test_no_run_and_a_run_twice(tables, tmp_path):
     assert t["measures"].empty and (tmp_path / "none" / "cortical_erna_mV.csv").exists()
     with pytest.raises(ValueError, match="give each run once"):
         cortical.cortical_measures([path, path])
+
+
+def _fake_block(left_out=""):
+    times = np.arange(-2, 49.6, 1000 / 50000.0) / 1000
+    good = np.sin(2 * np.pi * 250 * times) * 1e-4
+    data = np.vstack([good, np.full_like(good, np.nan)])
+    return {"block": {"study_id": "MOTIF1", "block": "run-1", "stage": "stage2", "stim_site": "M1",
+                      "target1": "STN", "case_status": ""},
+            "provenance": {"profile": "cortical", "settings": {"max_peaks": 8,
+                                                               "measure_branches": ["not_deartifacted"]}},
+            "status": "done", "code": "", "reason": "",
+            "segments": {"M1": {"outputs": {"dbs_bipolar": {
+                "deartifacted": {"status": "no template", "conditions": {}},
+                "not_deartifacted": {"status": "ok", "conditions": {"group3_3": {
+                    "times": times, "fs": 50000.0, "nave": 20, "channels": ["lead1_c6-lead1_c5", "lead1_c7-lead1_c6"],
+                    "data": data, "left_out": ["", left_out]}}}}}}}}
+
+
+def test_a_left_out_channel_keeps_its_row_and_a_missing_output_is_listed(monkeypatch):
+    monkeypatch.setattr(cortical, "read_block", lambda path: _fake_block("contact 7 do-not-use"))
+    t = cortical.cortical_measures(["x.h5"], outputs=("dbs_bipolar", "dbs_bipolar", "ecog_bipolar"))
+    m = t["measures"].set_index("channel")
+    assert len(m) == 2 #dbs_bipolar asked twice: measured once
+    assert m.loc["lead1_c7-lead1_c6", "reason"] == "left out: contact 7 do-not-use"
+    assert np.isnan(m.loc["lead1_c7-lead1_c6", "rms"]) and np.isfinite(m.loc["lead1_c6-lead1_c5", "rms"])
+    assert m["fs"].eq(50000.0).all()
+    s = t["skipped"]
+    assert list(zip(s["output"], s["reason"])) == [("ecog_bipolar", "not in the block file")]
+    w = cortical.cortical_waveforms(["x.h5"])
+    assert set(w["channel"]) == {"lead1_c6-lead1_c5"}
+
+
+def test_a_partial_run_says_why(monkeypatch):
+    block = _fake_block()
+    block["status"], block["reason"] = "partial", "no DBS bipolar probe average could be post-processed"
+    block["segments"]["M1"]["outputs"]["dbs_bipolar"]["not_deartifacted"]["status"] = "too short"
+    monkeypatch.setattr(cortical, "read_block", lambda path: block)
+    t = cortical.cortical_measures(["x.h5"])
+    assert t["measures"].empty
+    assert set(t["skipped"]["reason"]) == {"not_deartifacted: too short",
+                                           "partial: no DBS bipolar probe average could be post-processed"}

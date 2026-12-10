@@ -9,7 +9,14 @@ PROVISIONAL). The lead isn't stimulated, so every DBS bipolar pair is measured (
 isn't confirmed for these leads); erna_pair marks her 7 ERNA pairs (erna.ERNA_PAIRS) among them.
 
 Measures are erna.erna_measures (3 to 20 ms after time 0) and the coastline index over the same window, its noise
-window the last 7 ms of the waveform (42 to 50 ms after the probe), as crosstalk.py.
+window the last 7 ms of the stored waveform (about 42.6 to 49.6 ms with the default crop), as crosstalk.py. The
+coastline sums sample-to-sample steps, so a 10 kHz run's and a 50 kHz run's aren't on one scale: fs is in every row.
+Time 0 is the probe's artifact peak on the lead; where that peak isn't clear, the audit's first artifact step (the
+run's warning W601).
+
+Labels: target is the run's DBS recording target (the case row's recording_target), on ECoG rows too. A channel
+left out by post-processing keeps its row with NaN measures and the reason. An output or branch that didn't finish is
+listed in "skipped" with its run, so a run with DBS rows but no ECoG rows says why.
 
 No z-scores: there is no single pulse, and the baseline window is a choice still open (PROVISIONAL settings
 zscore_* are REQUIRED in the cortical profile).
@@ -29,32 +36,47 @@ from analyze_dbs.release import _volt_columns
 PROFILE = "cortical"
 KEYS = ["study_id", "block", "output", "condition", "channel"]
 LABELS = ["study_id", "block", "stage", "stim_site", "target", "case_status", "output", "branch", "condition",
-          "channel", "erna_pair", "nave"]
-SKIPPED_COLUMNS = ["path", "study_id", "block", "reason"]
+          "channel", "erna_pair", "nave", "fs"]
+SKIPPED_COLUMNS = ["path", "study_id", "block", "output", "reason"]
 COASTLINE_NOISE_MS = 7.0
 ERNA_CHANNELS = {f"{lead}_c{a}-{lead}_c{b}" for lead in ("lead1", "lead2") for a, b in erna.ERNA_PAIRS}
 
 
-def _rows(block: dict, outputs) -> list:
-    #one dict per finished waveform: LABELS, "fs", "_signal" (V), "_times_ms"; an all-NaN channel (left out) isn't one
+def _rows(block: dict, outputs, missing=None) -> list:
+    """
+    One dict per stored waveform of the branches the profile measures: LABELS, "_signal" (V), "_times_ms",
+    "_left_out" (why a channel is all NaN, "" when kept). missing: a list given the outputs or branches that didn't
+    finish, as (output, reason)
+    """
     labels = block["block"]
+    measured = block["provenance"]["settings"].get("measure_branches", ["not_deartifacted"])
     rows = []
     for site, seg in block["segments"].items():
         for output in outputs:
-            for branch, b in seg["outputs"].get(output, {}).items():
+            if output not in seg["outputs"]:
+                if missing is not None:
+                    missing.append((output, "not in the block file"))
+                continue
+            for branch, b in seg["outputs"][output].items():
+                if branch not in measured:
+                    continue
                 if b["status"] != "ok":
+                    if missing is not None:
+                        missing.append((output, f"{branch}: {b['status']}"))
                     continue
                 for condition, c in b["conditions"].items():
-                    for channel, signal in zip(c["channels"], c["data"]):
+                    left = c.get("left_out", [""] * len(c["channels"]))
+                    for channel, signal, why in zip(c["channels"], c["data"], left):
                         if not np.isfinite(signal).any():
-                            continue
+                            why = why or "no finite sample"
                         rows.append({"study_id": labels.get("study_id", ""), "block": labels.get("block", ""),
                                      "stage": labels.get("stage", ""), "stim_site": labels.get("stim_site", site),
                                      "target": str(labels.get("target1", "")).lower(),
                                      "case_status": labels.get("case_status", ""), "output": output,
                                      "branch": branch, "condition": condition, "channel": channel,
                                      "erna_pair": channel in ERNA_CHANNELS, "nave": c["nave"], "fs": c["fs"],
-                                     "_signal": np.asarray(signal, float), "_times_ms": c["times"] * 1000})
+                                     "_signal": np.asarray(signal, float), "_times_ms": c["times"] * 1000,
+                                     "_left_out": why if not np.isfinite(signal).any() else ""})
     return rows
 
 
@@ -66,10 +88,10 @@ def _readable(paths):
         labels = block["block"]
         where = {"path": path, "study_id": labels.get("study_id", ""), "block": labels.get("block", "")}
         if block["provenance"]["profile"] != PROFILE:
-            skipped.append({**where, "reason": f"profile {block['provenance']['profile']!r}, not {PROFILE}"})
+            skipped.append({**where, "output": "", "reason": f"profile {block['provenance']['profile']!r}, not {PROFILE}"})
             continue
         if block["status"] == "refused":
-            skipped.append({**where, "reason": f"refused {block['code']}: {block['reason']}"})
+            skipped.append({**where, "output": "", "reason": f"refused {block['code']}: {block['reason']}"})
             continue
         key = (where["study_id"], where["block"])
         if key in seen:
@@ -85,19 +107,28 @@ def cortical_measures(paths, outputs=("dbs_bipolar",)) -> dict:
     Input: paths: block files (any order); outputs: the waveform outputs measured (DBS bipolar by default; the ECoG
         outputs are "ecog_bipolar" and "ecog_commonavg", the lead's common average "dbs_commonavg")
     Returns: {"measures": one row per (run, output, condition, channel): LABELS, units "V", erna_measures' columns,
-                  coastline; sorted by KEYS,
-              "skipped": one row per file not measured (another profile, refused, or no finished waveform), with why}
+                  coastline; sorted by KEYS. A left-out channel's row has NaN measures and says why,
+              "skipped": one row per file not measured (another profile, refused) and per output or branch of a run
+                  that didn't finish (output names it), with why}
     Raises ValueError for a run (study_id, block) given twice
     """
+    outputs = tuple(dict.fromkeys(outputs)) #each output once, and a generator read once for every run
     measures = []
     readable, skipped = _readable(paths)
     for path, block, where in readable:
-        rows = _rows(block, outputs)
-        if not rows:
-            skipped.append({**where, "reason": f"no finished waveform in {', '.join(outputs)}"})
-            continue
+        missing = []
+        rows = _rows(block, outputs, missing)
+        skipped += [{**where, "output": output, "reason": why} for output, why in missing]
+        if block["status"] == "partial" and block["reason"]:
+            skipped.append({**where, "output": "", "reason": f"partial: {block['reason']}"})
         max_peaks = int(block["provenance"]["settings"]["max_peaks"])
         for r in rows:
+            if r["_left_out"]:
+                m = erna.erna_measures(np.full(len(r["_signal"]), np.nan), r["_times_ms"], r["fs"],
+                                       max_peaks=max_peaks)
+                m.update(coastline=np.nan, reason=f"left out: {r['_left_out']}")
+                measures.append({**{k: r[k] for k in LABELS}, "units": "V", **m})
+                continue
             m = erna.erna_measures(r["_signal"], r["_times_ms"], r["fs"], max_peaks=max_peaks)
             try:
                 m["coastline"] = erna.coastline_index(r["_signal"], r["_times_ms"], noise_ms=COASTLINE_NOISE_MS)
@@ -120,9 +151,10 @@ def cortical_waveforms(paths, outputs=("dbs_bipolar",), channels=None) -> pd.Dat
     Raises ValueError for a run given twice
     """
     parts = []
+    outputs = tuple(dict.fromkeys(outputs))
     for _, block, _ in _readable(paths)[0]:
         for r in _rows(block, outputs):
-            if channels is not None and r["channel"] not in channels:
+            if r["_left_out"] or (channels is not None and r["channel"] not in channels):
                 continue
             n = len(r["_signal"])
             parts.append(pd.DataFrame({**{k: [r[k]] * n for k in LABELS}, "time_ms": r["_times_ms"],
