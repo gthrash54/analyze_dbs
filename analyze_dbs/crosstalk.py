@@ -167,11 +167,11 @@ def crosstalk_measures(paths, output: str = "dbs_bipolar", baseline=None, pre=ZS
         if block["status"] != "refused" and key in seen:
             raise ValueError(f"{key} is in {seen[key]} and {path}: give each block once")
         seen.setdefault(key, path)
-        if block["provenance"]["profile"] != "crosstalk":
-            skipped.append({**where, "reason": f"profile {block['provenance']['profile']!r}, not crosstalk"})
-            continue
         if block["status"] == "refused":
             skipped.append({**where, "reason": f"refused {block['code']}: {block['reason']}"})
+            continue
+        if block["provenance"]["profile"] != "crosstalk":
+            skipped.append({**where, "reason": f"profile {block['provenance']['profile']!r}, not crosstalk"})
             continue
         rows = _rows(block, output)
         if not rows:

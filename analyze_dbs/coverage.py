@@ -51,9 +51,9 @@ COVERAGE = [
      "outcome": "probe path (PROVISIONAL, Garrett's MOTIF rule): each triplet's third pulse averaged around the "
                 "artifact peak, not-de-artifacted post-processing, measures on every DBS pair; refused E117 when the "
                 "pulse audit fails (a marker with no artifact or an artifact with no marker)",
-     "real_run": "all 60 stimulation runs: 52 done (48 at 50 kHz, 4 at 10 kHz), 8 refused E117; check agrees on all",
-     "planned": "M7: the cortical tables (analyze_dbs.cortical, mV, every DBS pair and the ECoG) on all runs, "
-                "cohort sweep"},
+     "real_run": "M7, all 60 stimulation runs end to end: 52 done (48 at 50 kHz, 4 at 10 kHz), 8 refused E117; the "
+                 "cortical tables (analyze_dbs.cortical) hold all 52, 21 DBS pairs and the ECoG per run",
+     "planned": "z-scores once a baseline window is chosen; case_rows.csv (M4) to say which values are documented"},
     {"family": "Cortical runs without stimulation", "cohorts": ("motif", "dlpfc"), "stage": "",
      "motif_disposition": "candidate baseline",
      "stim": "none, or withheld or unlisted in motif_runs.csv",
