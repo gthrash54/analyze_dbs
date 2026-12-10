@@ -52,7 +52,8 @@ COVERAGE = [
                 "artifact peak, not-de-artifacted post-processing, measures on every DBS pair; refused E117 when the "
                 "pulse audit fails (a marker with no artifact or an artifact with no marker)",
      "real_run": "all 60 stimulation runs: 52 done (48 at 50 kHz, 4 at 10 kHz), 8 refused E117; check agrees on all",
-     "planned": "M4-M7: case-row format, suspect contacts, MOTIF measure profile and cohort rows, cohort sweep"},
+     "planned": "M7: the cortical tables (analyze_dbs.cortical, mV, every DBS pair and the ECoG) on all runs, "
+                "cohort sweep"},
     {"family": "Cortical runs without stimulation", "cohorts": ("motif", "dlpfc"), "stage": "",
      "motif_disposition": "candidate baseline",
      "stim": "none, or withheld or unlisted in motif_runs.csv",
