@@ -67,8 +67,11 @@ def test_the_made_up_erna_is_measured(tables):
 def test_files_written_and_refused_blocks_skipped(tables):
     t, folder = tables
     assert list(t["skipped"]["reason"].str[:12]) == ["refused E119"]
-    back = pd.read_csv(folder / "tables" / "crosstalk_measures.csv")
-    assert len(back) == len(t["measures"])
+    back = pd.read_csv(folder / "tables" / "crosstalk_erna_mV.csv")
+    assert len(back) == len(t["measures"]) and "units" not in back
+    v = t["measures"].reset_index(drop=True)
+    assert back["rms"].to_numpy() == pytest.approx(v["rms"].to_numpy() * 1000, nan_ok=True)
+    assert not (folder / "tables" / "crosstalk_erna_z_own_voice.csv").exists()
 
 
 def test_split_condition():
@@ -91,3 +94,107 @@ def test_a_left_out_pair_is_not_a_row(monkeypatch):
     monkeypatch.setattr(crosstalk, "read_block", lambda path: block)
     m = crosstalk.crosstalk_measures(["x.h5"])["measures"]
     assert list(m["channel"]) == ["lead1_c6-lead1_c5"]
+
+
+@pytest.fixture(scope="module")
+def zscored(tables):
+    _, folder = tables
+    paths = sorted((folder / "out").glob("*.h5"))
+    return crosstalk.write_tables(paths, folder / "z", baseline="own_voice"), folder
+
+
+def test_z_rows_are_the_volt_rows_over_their_ruler(zscored):
+    t, folder = zscored
+    m, b = t["measures"], t["baselines"]
+    assert set(m["units"]) == {"V", "z"} and (m["units"] == "V").sum() == (m["units"] == "z").sum()
+    assert len(b) == 8 and (b["ruler"] > 0).all()
+    assert set(b.loc[b["lead"] == "lead1", "single"]) == {"single_1"}
+    assert set(b.loc[b["lead"] == "lead2", "single"]) == {"single_2"}
+    #a peak-to-trough amplitude doesn't move with the zero, so in z it is the volt amplitude over the lead's ruler
+    v = m[m["units"] == "V"].set_index(crosstalk.KEYS)
+    z = m[m["units"] == "z"].set_index(crosstalk.KEYS)
+    ruler = v["lead"].map(b.groupby("lead")["ruler"].first())
+    assert z["amplitudes_1"].to_numpy() == pytest.approx((v["amplitudes_1"] / ruler).to_numpy(), rel=1e-6,
+                                                         nan_ok=True)
+    assert (z["latencies_1"].fillna(-1) == v["latencies_1"].fillna(-1)).all()
+    for name in ("crosstalk_erna_z_own_voice.csv", "crosstalk_baselines_own_voice_mV.csv"):
+        assert (folder / "z" / name).exists()
+
+
+def test_a_baseline_single_that_is_missing_says_so(monkeypatch):
+    import numpy as np
+    times = np.arange(-2, 40, 1000 / 24414.0625) / 1000
+    good = np.sin(2 * np.pi * 250 * times) * 1e-4
+    block = {"block": {"study_id": "synthetic", "block": "crosstalk", "target1": "STN", "target2": "GPi"},
+             "provenance": {"profile": "crosstalk", "settings": {"max_peaks": 8}}, "status": "done",
+             "segments": {"crosstalk": {"outputs": {"dbs_bipolar": {"not_deartifacted": {"status": "ok", "conditions": {
+                 "single_1": {"times": times, "fs": 24414.0625, "nave": 15, "channels": ["lead1_c6-lead1_c5"],
+                              "data": good[None]}}}}}}}}
+    monkeypatch.setattr(crosstalk, "read_block", lambda path: block)
+    m = crosstalk.crosstalk_measures(["x.h5"], baseline="single_2")["measures"]
+    z = m[m["units"] == "z"]
+    assert len(z) == 1 and z["reason"].iloc[0] == "z units: no single_2 waveform on lead1 for the baseline"
+    assert z["rms"].isna().all()
+    with pytest.raises(ValueError, match="baseline must be"):
+        crosstalk.crosstalk_measures([], baseline="single")
+
+
+def test_waveforms_are_the_block_signals_in_mV(tables):
+    t, folder = tables
+    paths = sorted((folder / "out").glob("*.h5"))
+    w = crosstalk.crosstalk_waveforms(paths, conditions=["single_1", "bursthf_1"])
+    assert set(w["condition"]) == {"single_1", "bursthf_1"}
+    assert set(w["channel"]) == set(t["measures"]["channel"])
+    assert w.groupby(["condition", "pulse"], dropna=False).ngroups == 11
+    one = crosstalk.crosstalk_waveforms(paths, conditions=["single_1"], channels=["lead1_c7-lead1_c6"])
+    block = block_file.read_block(paths[0])
+    c = block["segments"]["crosstalk"]["outputs"]["dbs_bipolar"]["not_deartifacted"]["conditions"]["single_1"]
+    assert one["value_mV"].to_numpy() == pytest.approx(c["data"][c["channels"].index("lead1_c7-lead1_c6")] * 1000)
+    assert one["time_ms"].to_numpy() == pytest.approx(c["times"] * 1000)
+
+
+def test_the_ruler_and_zero_by_hand(zscored):
+    #the lead 1 ruler pooled by hand from single_1's windows (pre -2 < t < -1 ms, the last 5 ms), and the zero used:
+    #a z row's RMS is the RMS of (signal - zero) / ruler, which the zero moves (the 600 Hz filter keeps the mean)
+    import numpy as np
+    from analyze_dbs import erna
+    t, folder = zscored
+    paths = sorted((folder / "out").glob("*.h5"))
+    w = crosstalk.crosstalk_waveforms(paths, conditions=["single_1"])
+    w = w[w["lead"] == "lead1"]
+    end = w["time_ms"].max()
+    ss = df = 0.0
+    zeros = {}
+    for channel, g in w.groupby("channel"):
+        pre = g.loc[(g["time_ms"] > -2) & (g["time_ms"] < -1), "value_mV"]
+        post = g.loc[(g["time_ms"] > end - 5) & (g["time_ms"] <= end), "value_mV"]
+        zeros[channel] = (pre.mean() + post.mean()) / 2
+        for x in (pre, post):
+            ss += x.var(ddof=1) * (len(x) - 1)
+            df += len(x) - 1
+    b = t["baselines"].set_index("channel")
+    lead1 = b[b["lead"] == "lead1"]
+    assert lead1["ruler"].iloc[0] * 1000 == pytest.approx(np.sqrt(ss / df), rel=1e-9)
+    assert (lead1["zero"] * 1000).to_dict() == pytest.approx(zeros, rel=1e-9)
+    channel = "lead1_c7-lead1_c6"
+    g = w[w["channel"] == channel]
+    z = (g["value_mV"].to_numpy() - zeros[channel]) / np.sqrt(ss / df)
+    m = t["measures"]
+    row = m[(m["condition"] == "single_1") & (m["channel"] == channel) & (m["units"] == "z")]
+    assert row["rms"].iloc[0] == pytest.approx(erna.erna_rms(z, g["time_ms"].to_numpy(), 24414.0625), rel=1e-6)
+
+
+def test_each_lead_keeps_its_target(tables):
+    m = tables[0]["measures"]
+    assert set(m.loc[m["lead"] == "lead1", "target"]) == {"stn"}
+    assert set(m.loc[m["lead"] == "lead2", "target"]) == {"gpi"}
+
+
+def test_no_block_and_a_block_twice(tables, tmp_path):
+    _, folder = tables
+    t = crosstalk.write_tables([], tmp_path / "none", baseline="own_voice")
+    assert t["measures"].empty and (tmp_path / "none" / "crosstalk_erna_z_own_voice.csv").exists()
+    path = sorted((folder / "out").glob("*.h5"))
+    done = [p for p in path if crosstalk.read_block(p)["status"] != "refused"][0]
+    with pytest.raises(ValueError, match="give each block once"):
+        crosstalk.crosstalk_measures([done, done])
