@@ -26,6 +26,17 @@ COVERAGE = [
                 "rule fails (stim contacts not 2-3-4, case status not match, unknown lead model)",
      "real_run": "uh3021 increment1_depth1",
      "planned": "uh3021 increment2, uh3015, uh3010/uh3004 split blocks, uh3002, uh3006 once downloaded (U7-U9)"},
+    {"family": "TDT crosstalk", "cohorts": ("uh",), "stage": "stage1", "block": "crosstalk",
+     "stim": "a TDT store per pulse per voice (A on lead 1, B on lead 2), with count; the lab's uh3_crosstalk_noSwitch "
+             "sequence (63 conditions x 15)",
+     "profile": "crosstalk", "code": "",
+     "outcome": "crosstalk path (PROVISIONAL, Sarah has no finished method): events named from the sequence, stage 1 "
+                "epochs and averages with contacts 2-4 of both leads left out, not-de-artifacted post-processing, "
+                "measures on every surviving ERNA pair with lead_fires; refused E119 when the table doesn't fit the "
+                "sequence; version 6 files read with the do-not-use table",
+     "real_run": "the 13 crosstalk blocks are run in XT4",
+     "planned": "XT4: the 8 standard blocks end to end; uh3001 (both voices logged at every moment) and the uh3004/"
+                "uh3005 burst-assay protocol stay refused E119 until they get their own rules"},
     {"family": "Stage 2 externalized leads", "cohorts": ("uh",), "stage": "stage2",
      "stim": "BrainVision, one marker per pulse (R15 or S15), count and period unknown; uh3005's 4 are TDT",
      "profile": "stage2", "code": "E114",
