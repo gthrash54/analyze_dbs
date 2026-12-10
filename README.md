@@ -17,3 +17,23 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 pytest -q
 ```
+
+## Crosstalk tables (UH stage 1)
+
+From the block files `erna run` (preprocess_dbs) writes for the crosstalk blocks:
+
+```python
+from pathlib import Path
+from analyze_dbs import crosstalk
+
+paths = sorted(Path("out").rglob("*crosstalk*.h5"))
+crosstalk.write_tables(paths, "tables/crosstalk")                         # crosstalk_erna_mV.csv, crosstalk_skipped.csv
+crosstalk.write_tables(paths, "tables/crosstalk", baseline="own_voice")  # adds crosstalk_erna_z_own_voice.csv
+waves = crosstalk.crosstalk_waveforms(paths, conditions=["single_1", "pp17_3"])  # one row per sample, in mV, for plots
+```
+
+One row per (block, condition, burst pulse, ERNA pair). `voices` says which voices fire (A = lead 1, B = lead 2) and
+`lead_fires` whether the row's own lead's voice fires. z-scores need a `baseline`: `single_1`, `single_2`,
+`single_5` or `own_voice` (single_1 for lead 1, single_2 for lead 2). Which one is a choice still open. The module
+docstring (`analyze_dbs/crosstalk.py`) says what time 0 is for pairs and bursts, and which burst pulses have no
+measures.

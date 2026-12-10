@@ -4,7 +4,10 @@
 
 - `crosstalk`: the measure table of UH stage 1 crosstalk block files (`crosstalk_measures`, `write_tables`), one row
   per (block, condition, burst pulse, ERNA pair) in volts, with `voices` and `lead_fires`; left-out pairs (NaN rows)
-  are not measured; no z-scores until a baseline single is chosen (PROVISIONAL)
+  are not measured; mV tables as the increment release (`crosstalk_erna_mV.csv`); z-scores when a `baseline` is
+  named (single_1, single_2, single_5 or own_voice; PROVISIONAL, the choice is open), one baseline group per lead of
+  each block; a block given twice is refused
+- `crosstalk.crosstalk_waveforms`: the averaged waveforms as one long table in mV, for plots
 - `coverage`: a TDT crosstalk row
 
 ## 0.2.0 (stage 1 cohort tables)
