@@ -34,9 +34,10 @@ COVERAGE = [
                 "epochs and averages with contacts 2-4 of both leads left out, not-de-artifacted post-processing, "
                 "measures on every surviving ERNA pair with lead_fires; refused E119 when the table doesn't fit the "
                 "sequence; version 6 files read with the do-not-use table",
-     "real_run": "the 13 crosstalk blocks are run in XT4",
-     "planned": "XT4: the 8 standard blocks end to end; uh3001 (both voices logged at every moment) and the uh3004/"
-                "uh3005 burst-assay protocol stay refused E119 until they get their own rules"},
+     "real_run": "XT4: uh3008, uh3009, uh3012, uh3013, uh3015, uh3017, uh3021, uh3024 crosstalk done (63 conditions "
+                 "each); uh3001 crosstalk1/2, uh3004 dbs_crosstalk, uh3005 ppBurstAssay and _v2 refused E119",
+     "planned": "uh3001 (both voices logged at every moment) and the uh3004/uh3005 burst-assay protocol stay refused "
+                "until they get their own rules"},
     {"family": "Stage 2 externalized leads", "cohorts": ("uh",), "stage": "stage2",
      "stim": "BrainVision, one marker per pulse (R15 or S15), count and period unknown; uh3005's 4 are TDT",
      "profile": "stage2", "code": "E114",
