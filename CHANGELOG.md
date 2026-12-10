@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 (crosstalk, cortical and stage 2 tables)
+
 - `stage2`: stage 2 tables: `stage2_index` (one row per stored average, written as stage2_index.csv) and
   `stage2_waveforms` (long table in mV, filtered by condition, channel and run); no measures until the stage 2
   window is chosen. Coverage row: stage 2 built

@@ -1,8 +1,9 @@
 # analyze_dbs
 
 Measures and analyzes the Walker lab's intraoperative DBS evoked responses (ERNA). It starts from the post-processed
-waveforms that [preprocess_dbs](https://github.com/gthrash54/preprocess_dbs) makes: time 0 at the artifact peak,
-running by default to just before the next pulse (her current post-stimulus window; a 45 ms crop is an option).
+waveforms that [preprocess_dbs](https://github.com/gthrash54/preprocess_dbs) makes. For stage 1 (TDT), time 0 is at
+the artifact peak and each waveform runs by default to just before the next pulse (her current post-stimulus window;
+a 45 ms crop is an option). Stage 2 timing is described in its section below.
 
 Work in progress. It follows the lab's MATLAB code for the ERNA parameters (latencies, amplitudes, frequency, RMS,
 coastline burst index, z-scoring), with the lab's known bugs fixed.
@@ -51,3 +52,23 @@ waves = cortical.cortical_waveforms(paths, channels=["lead1_c8-lead1_c1"])      
 One row per (run, output, channel): the average of every triplet's third pulse, time 0 at its artifact peak. Every
 DBS pair is measured (the lead isn't stimulated); `erna_pair` marks her 7. No z-scores: the baseline window isn't
 chosen.
+
+## Stage 2 tables (UH BrainVision)
+
+```python
+from pathlib import Path
+from analyze_dbs import stage2
+
+paths = sorted(Path("out").rglob("*.h5"))                 # block files of other profiles are skipped
+stage2.write_tables(paths, "tables/stage2")             # stage2_index.csv, stage2_skipped.csv
+waves = stage2.stage2_waveforms(paths, branch="deartifacted", conditions=["single"],
+                                channels=["lead1_c3-lead1_c4"])  # mV, for plots
+```
+
+`stage2_index` has one row per stored average: study, block, stimulated lead, run (`stim`: `stim<contact>`, or
+`stim<contact>_run<k>` when a contact repeats), output (DBS bipolar or common average), branch (`not_deartifacted` or
+`deartifacted`) and its status, condition, number of epochs (`nave`), `n_samples`, `fs`, channels and the channels
+left out. Time 0 is the pulse marker (her TTL), 1 ms after the epoch start; a pair's not-de-artifacted waveform is
+timed from its first pulse, and its de-artifacted one is the test pulse's response after template alignment (the
+module docstring has the details). Rest starts at 0 on its first kept sample. No measures or z-scores yet: the stage 2
+measure window and z baseline aren't chosen.
