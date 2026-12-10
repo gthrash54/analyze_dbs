@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `crosstalk`: the measure table of UH stage 1 crosstalk block files (`crosstalk_measures`, `write_tables`), one row
+  per (block, condition, burst pulse, ERNA pair) in volts, with `voices` and `lead_fires`; left-out pairs (NaN rows)
+  are not measured; no z-scores until a baseline single is chosen (PROVISIONAL)
+- `coverage`: a TDT crosstalk row
+
 ## 0.2.0 (stage 1 cohort tables)
 
 - `cohort`: the manifest from the block table and the cleaned files (`make_manifest`, with a disposition per row),
