@@ -33,7 +33,8 @@ from analyze_dbs.merge import KEYS
 VOLT_COLUMNS = ("rms", "coastline", "zero", "ruler")
 VOLT_PREFIXES = ("amplitudes_",)
 FLOAT_FORMAT = "%.10g" #10 significant digits: far below any measure's precision, and the same text every time
-RELEASE_FORMAT = 1 #the release's own layout version: bump when a table or column changes meaning
+RELEASE_FORMAT = 2 #the release's own layout version: bump when a table or column changes meaning (2: baselines have a
+#block column, one zero per block's channel; the coastline end counts only ERNA samples; her hand exclusions)
 PATH_COLUMNS = ("path", "output", "input")
 _FOLDER = re.compile(r"(?:[A-Za-z]:)?(?:/[^/\s'\",;:()]+)+/") #a folder path ending in "/", inside free text
 
@@ -140,17 +141,18 @@ def _analysis_code() -> dict:
     return {"version": package, "commit": commit, "dirty": dirty}
 
 
-def provenance(paths, output: str = "dbs_bipolar") -> dict:
+def provenance(paths, output: str = "dbs_bipolar", exclusions=None) -> dict:
     """
     Where a release's numbers came from: {"release_format", "analysis": analyze_dbs's version, commit and whether its
     checkout had changes, "merge": the output measured and the merge's fixed choices, "blocks": per block file its
     name, sha256, study_id, stage, block, status, code, commit, release stamp, config hash, pipeline version, profile,
     crop_ms, input clean version and settings (sorted by study, stage, block, file name), "commits", "releases": the
     distinct ones}. File names only, no folders. Every merged block is listed: z-score baselines and coastline end
-    times depend on the whole set
+    times depend on the whole set. exclusions: the ones merge_blocks was given (None: merge.HAND_EXCLUSIONS, its
+    default), recorded under "merge"
     """
     import h5py
-    from analyze_dbs.merge import COASTLINE_NOISE_MS, MERGE_SETTINGS
+    from analyze_dbs.merge import COASTLINE_NOISE_MS, HAND_EXCLUSIONS, MERGE_SETTINGS
     rows = []
     for path in paths:
         with h5py.File(path, "r") as f:
@@ -169,7 +171,8 @@ def provenance(paths, output: str = "dbs_bipolar") -> dict:
     rows.sort(key=lambda r: (r["study_id"], r["stage"], r["block"], r["block_file"], r["sha256"]))
     return {"release_format": RELEASE_FORMAT, "analysis": _analysis_code(),
             "merge": {"output": output, "settings_read": list(MERGE_SETTINGS), "coastline_noise_ms": COASTLINE_NOISE_MS,
-                      "float_format": FLOAT_FORMAT},
+                      "float_format": FLOAT_FORMAT,
+                      "exclusions": [list(e) for e in (HAND_EXCLUSIONS if exclusions is None else exclusions)]},
             "blocks": rows, "commits": sorted({r["commit"] for r in rows}),
             "releases": sorted({r["release"] for r in rows})}
 

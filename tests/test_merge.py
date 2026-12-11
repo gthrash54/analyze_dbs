@@ -236,7 +236,7 @@ def test_her_hand_exclusions_go_after_the_zscore(tmp_path):
     merged, everything = merge_blocks(paths), merge_blocks(paths, exclusions=())
     assert set(merged["measures"]["block"]) == {"increment1_depth1"}
     assert set(everything["measures"]["block"]) == {"increment1_depth1", "increment1_depth4"}
-    hand = merged["skipped"][merged["skipped"]["reason"].str.startswith("her hand exclusion")]
+    hand = merged["skipped"][merged["skipped"]["reason"].str.startswith("hand exclusion")]
     assert set(zip(hand["block"], hand["branch"])) == {("increment1_depth4", "deartifacted"),
                                                        ("increment1_depth4", "not_deartifacted")}
     assert set(merged["baselines"]["block"]) == {"increment1_depth1"}
@@ -285,3 +285,32 @@ def test_each_retake_keeps_its_own_zero(tmp_path):
     cols = ["rms", "coastline", "amplitudes_1"]
     np.testing.assert_allclose(z[z["block"] == "increment1_depth1_v2"][cols].to_numpy(),
                                z[z["block"] == "increment1_depth1"][cols].to_numpy(), rtol=1e-9)
+
+
+def test_a_condition_with_no_erna_sample_is_measured_without_an_end(tmp_path):
+    #every ERNA row of pp1.8 is NaN (only the non-ERNA pair has samples) and no other block has it: nothing sets its
+    #coastline end, so its coastline is NaN with a reason; the rest of the block is still merged
+    r = _result("increment1_depth1", 1)
+    r["segments"]["stim2"]["cleaned"]["dbs_bipolar"]["deartifacted"]["pp1.8"].data[:2] = np.nan
+    merged = merge_blocks(_write(tmp_path, r))
+    m = merged["measures"]
+    pair = m[(m["branch"] == "deartifacted") & (m["condition"] == "pp1.8")]
+    assert pair["coastline"].isna().all() and pair["reason"].str.len().gt(0).all()
+    assert np.isfinite(m[m["condition"] == "single"]["coastline"]).all()
+    assert ("deartifacted", "pp1.8") not in set(zip(merged["end_ms"]["branch"], merged["end_ms"]["condition"]))
+
+
+def test_an_infinite_last_sample_is_not_taken_for_padding(tmp_path):
+    #only NaN is padding: an infinite value at the end stays and the z baseline refuses it
+    r = _result("increment1_depth1", 1)
+    r["segments"]["stim2"]["cleaned"]["dbs_bipolar"]["deartifacted"]["single"].data[0, -1] = np.inf
+    with pytest.raises(ValueError, match="infinite"):
+        merge_blocks(_write(tmp_path, r))
+
+
+def test_an_empty_merge_still_has_its_end_columns(tmp_path):
+    only = _result("increment1_depth4", 1)
+    only["block"]["study_id"] = "uh3004"
+    merged = merge_blocks(_write(tmp_path, only))
+    assert merged["measures"].empty
+    assert list(merged["end_ms"].columns) == ["study_id", "stage", "branch", "condition", "end_ms"]

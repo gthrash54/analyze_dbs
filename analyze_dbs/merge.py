@@ -120,10 +120,11 @@ def _without_nan_tail(signal, times_ms):
     #preprocess_dbs trims each lead (and ECoG strip) on its own, as hers: a lead that ends earlier than the other has a
     #NaN tail in the block file. Measured over its own samples, as her tables hold them. A row NaN throughout (left
     #out, with its reason) stays as it is
-    finite = np.flatnonzero(np.isfinite(signal))
-    if len(finite) == 0:
+    #NaN only: an infinite value is a fault the measures refuse, not padding, so it stays
+    kept = np.flatnonzero(~np.isnan(signal))
+    if len(kept) == 0:
         return signal, times_ms
-    return signal[:finite[-1] + 1], times_ms[:finite[-1] + 1]
+    return signal[:kept[-1] + 1], times_ms[:kept[-1] + 1]
 
 
 def _excluded(rows: pd.DataFrame, exclusions) -> np.ndarray:
@@ -139,7 +140,7 @@ def _end_times(rows: pd.DataFrame) -> dict:
     #coastline end per (study_id, stage, branch, condition): the latest time with a sample, over rows with any sample
     ends = {}
     for r in rows.to_dict("records"):
-        if np.isfinite(r["_signal"]).any(): #tails are already off (_without_nan_tail); a NaN row has no end
+        if (~np.isnan(r["_signal"])).any(): #tails are already off (_without_nan_tail); a NaN row has no end
             key = (r["study_id"], r["stage"], r["branch"], r["condition"])
             ends[key] = max(float(r["_times_ms"][-1]), ends.get(key, -np.inf))
     return ends
@@ -200,11 +201,16 @@ def _measure(rows: pd.DataFrame, settings: dict, end_ms: dict, units: str) -> li
                         "nave": r["nave"], "units": units, **m})
             continue
         m = erna.erna_measures(r["_signal"], r["_times_ms"], r["fs"], max_peaks=int(settings["max_peaks"]))
+        end = end_ms.get((r["study_id"], r["stage"], r["branch"], r["condition"]))
+        if end is None: #no ERNA row of this condition has a sample, so nothing sets its end
+            m["coastline"] = np.nan
+            m["reason"] = m["reason"] or "coastline: no ERNA waveform of this condition has a sample to set its end"
+            out.append({**{k: r[k] for k in KEYS}, "target": r["target"], "stimulating": r["stimulating"],
+                        "nave": r["nave"], "units": units, **m})
+            continue
         try:
             m["coastline"] = erna.coastline_index(r["_signal"], r["_times_ms"], t1=t1, t2=t2,
-                                                  noise_ms=COASTLINE_NOISE_MS,
-                                                  end_ms=end_ms[(r["study_id"], r["stage"], r["branch"],
-                                                                 r["condition"])])
+                                                  noise_ms=COASTLINE_NOISE_MS, end_ms=end)
         except erna.UnmeasurableWaveform as error:
             m["coastline"] = np.nan
             m["reason"] = m["reason"] or f"coastline: {error}"
@@ -233,6 +239,7 @@ def merge_blocks(paths, output: str = "dbs_bipolar", echo=None, exclusions=HAND_
         chosen (merge one run at a time), a measure window other than 3-20 ms, or when a subject's blocks disagree on
         its targets
     """
+    exclusions = tuple(exclusions) #read once per block, so an iterator would be used up by the first
     summaries = [block_summary(p, output) for p in paths]
     #one block once: a block listed twice (or two files of one block) would double its rows and its baseline weight
     seen = {}
@@ -306,7 +313,8 @@ def merge_blocks(paths, output: str = "dbs_bipolar", echo=None, exclusions=HAND_
         kept_rows, gone = [], set()
         for s, rows, drop in subject_rows:
             for stim, branch in sorted(set(zip(rows["stim_contact"][drop], rows["branch"][drop]))):
-                skip(s, "her hand exclusion (FASTER.m:339-342): stimulating STN rows at this depth", stim, branch)
+                skip(s, "hand exclusion: rows of an excluded study, depth, target and stimulating status "
+                        "(hers by default, FASTER.m:339-342)", stim, branch)
             gone |= set(rows.loc[drop, ["stage", "branch", "block", "stim_contact", "channel"]].itertuples(index=False,
                                                                                                          name=None))
             if not drop.all():
@@ -346,7 +354,8 @@ def merge_blocks(paths, output: str = "dbs_bipolar", echo=None, exclusions=HAND_
                       .sort_values(["study_id", "stage", "branch", "depth", "block", "stim_contact", "channel"])
                       .reset_index(drop=True) if baselines else pd.DataFrame())
     end_table = pd.DataFrame([{"study_id": k[0], "stage": k[1], "branch": k[2], "condition": k[3], "end_ms": v}
-                              for k, v in sorted(end_ms.items())])
+                              for k, v in sorted(end_ms.items())],
+                             columns=["study_id", "stage", "branch", "condition", "end_ms"])
     skipped_table = (pd.DataFrame(skipped, columns=SKIPPED_COLUMNS).sort_values(SKIPPED_COLUMNS[:5])
                      .reset_index(drop=True))
     return {"measures": measure_table, "baselines": baseline_table, "skipped": skipped_table, "end_ms": end_table}
