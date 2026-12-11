@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+Accuracy review (F2, 2026-12-10):
+- `merge`: the coastline end is the latest time with a sample over the ERNA rows actually measured (it counted every
+  row of the output, NaN rows and non-ERNA pairs too); a condition with no such sample gets a NaN coastline with a
+  reason instead of a KeyError; a row's NaN tail (a lead trimmed shorter, preprocess_dbs) is dropped before measuring
+- `merge`: her hand exclusions (`HAND_EXCLUSIONS`, FASTER.m:339-342; `exclusions=()` for none), in the z baselines as
+  hers, then dropped before the coastline end and the measures, listed in skipped
+- `merge`: retakes at one depth keep one zero per block's channel (baselines table: new `block` column); the duplicate
+  check ignores refused files; an empty end table keeps its columns
+- `erna.zscore_baselines`: the post window's end is the latest time with a value
+- `release`: RELEASE_FORMAT 2; provenance records the exclusions
+
 ## 0.3.0 (crosstalk, cortical and stage 2 tables)
 
 - `stage2`: stage 2 tables: `stage2_index` (one row per stored average, written as stage2_index.csv) and

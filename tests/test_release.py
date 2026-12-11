@@ -64,7 +64,7 @@ def test_a_release_names_no_folder_and_documents_its_columns(merged_and_paths, t
     assert units[("erna_mV", "amplitudes_1")] == "mV" and units[("erna_z", "amplitudes_1")] == "z"
     assert units[("erna_mV", "latencies_3")] == "ms" and units[("baselines_mV", "ruler")] == "mV"
     info = provenance(paths)
-    assert info["release_format"] == 1 and info["merge"]["output"] == "dbs_bipolar"
+    assert info["release_format"] == 2 and info["merge"]["output"] == "dbs_bipolar"
     assert all(len(b["sha256"]) == 64 and b["settings"]["max_peaks"] == 8 for b in info["blocks"])
     assert set(info["analysis"]) == {"version", "commit", "dirty"}
 

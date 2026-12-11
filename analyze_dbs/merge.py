@@ -5,14 +5,16 @@ latest time across a subject's signals of one condition).
 
 merge_blocks(paths) works one subject at a time, so memory holds one subject's ERNA waveforms, never the cohort's:
     1. every file's summary is read without its waveforms (block_summary): its block labels, status, settings and
-       each condition's end time. A refused block, a block with no waveforms of the output, or a branch that didn't
-       finish is listed in "skipped" with its reason, not merged
-    2. per subject, pass A: the single-pulse ERNA waveforms of every block give the z-score baselines
+       branches. A refused block, a block with no waveforms of the output, or a branch that didn't finish is listed
+       in "skipped" with its reason, not merged
+    2. per subject, its ERNA waveforms (erna.select_erna_signals: her 7 pairs per lead, with target and stimulating)
+       are read from every block once
+    3. pass A: the single-pulse ERNA waveforms of every block give the z-score baselines
        (erna.zscore_baselines; Garrett's Q4 option B, single pulses only), one zero per channel and one ruler per
        baseline group
-    3. pass B, block by block: every ERNA waveform (erna.select_erna_signals: her 7 pairs per lead, with target and
-       stimulating) is measured raw (erna.erna_measures, erna.coastline_index) and z-scored (erna.apply_zscore) and
-       measured again
+    4. her hand exclusions (HAND_EXCLUSIONS) are dropped; the rows left give the coastline end times
+    5. pass B, block by block: every ERNA waveform left is measured raw (erna.erna_measures, erna.coastline_index) and
+       z-scored (erna.apply_zscore) and measured again
 The result doesn't depend on the order of paths: rows are sorted by their keys.
 
 Baseline group (PROVISIONAL, X2 in PIPELINE.md): her z-score tables are one per target and stimulating status, i.e.
@@ -20,12 +22,25 @@ one per recording lead within one increment, each holding every depth. So the ba
 each (stage, branch, increment, recording lead): its ruler is per depth inside that (Q4's "(subject, depth)" read
 within one of her tables) and its post window ends at that table's latest single-pulse time across depths, as hers.
 The "depth" key of the baselines table is increment<k>_<depth>_<lead>. Retakes at one depth (increment1_depth1 and
-increment1_depth1_v2) share their group, as both land under one depth label in her code; which retake counts is a
-question for Garrett (PIPELINE.md), and each row keeps its block name so either can be filtered out.
+increment1_depth1_v2) share their group's ruler, as both land under one depth label in her code; which retake counts
+is a question for Garrett (PIPELINE.md), and each row keeps its block name so either can be filtered out. Each
+retake's channel keeps its own zero (the baselines table has a block column): option B gives every channel its own
+zero, and the same pair in another recording is another channel. Pooled under one key, the two recordings' level
+difference would count as noise in the ruler and shift both zeros.
 
-Coastline end time: per (study_id, stage, branch, condition), the latest time across that subject's measured
-waveforms of that condition (finished branches the profile measures) in every block merged (her end time across "all
-tables"). So a subject's coastline indexes depend on which of its blocks are merged together.
+Coastline end time: per (study_id, stage, branch, condition), the latest time with a sample, across that subject's
+ERNA waveforms of that condition (finished branches the profile measures, her hand exclusions dropped) in every block
+merged: her end time across "all tables", taken after her exclusions (FASTER.m:339-342, then 363-368). Rows that
+aren't her ERNA pairs, rows left out (NaN throughout) and the NaN tail of a lead trimmed shorter than the other don't
+count, because her tables hold none of them. So a subject's coastline indexes depend on which of its blocks are
+merged together.
+
+Hand exclusions (HAND_EXCLUSIONS): her FASTER.m:339-342 drops the stimulating STN rows of uh3004 depth4 and of uh3005,
+uh3010 and uh3012 depth1, after her z-score and before her coastline end (FASTER.m:363-368). Same order here: they
+are in pass A (their single pulses can set the post window's end for the other depths of their table, as in hers;
+under option B their values touch only their own channels' zeros and their own depth's ruler), then dropped before
+the end times and pass B. Their baseline rows are left out of the baselines table, and the dropped rows are listed in
+"skipped".
 
 Units: the measures are in the block files' units (volts) for units "V", in baseline SDs for units "z". The release
 tables convert volts to mV (C6).
@@ -46,6 +61,10 @@ MERGE_SETTINGS = ("measure_branches", "max_peaks", "measure_window_ms", "zscore_
 COASTLINE_NOISE_MS = 7.0
 KEYS = ["study_id", "stage", "increment", "depth", "block", "stim_contact", "lead", "branch", "condition", "channel"]
 SKIPPED_COLUMNS = ["path", "study_id", "block", "stim_contact", "branch", "reason"]
+#her hand exclusions (incrementingExperiment_pull_wave_parameters_FASTER.m:339-342): (study_id, depth, target,
+#stimulating). Her depth is the depth label alone, so every increment at that depth is matched
+HAND_EXCLUSIONS = (("uh3004", "depth4", "stn", True), ("uh3005", "depth1", "stn", True),
+                   ("uh3010", "depth1", "stn", True), ("uh3012", "depth1", "stn", True))
 
 
 def _text(value) -> str:
@@ -57,8 +76,7 @@ def block_summary(path, output: str = "dbs_bipolar") -> dict:
     What a block file holds, without its waveforms
     Input: path: a block file (version BLOCK_FILE_VERSION), output: the waveform output to look at
     Returns: {"path", "status", "code", "reason", "block": the /block labels, "settings": the profile's settings,
-        "branches": {(stim_contact, branch): status}, "missing": [segments without the output],
-        "end_ms": {(branch, condition): latest time in ms, over the finished ("ok") branches}}
+        "branches": {(stim_contact, branch): status}, "missing": [segments without the output]}
     Raises ValueError for a file of another block file version (blocks.read_block's rule)
     """
     with h5py.File(path, "r") as f:
@@ -68,20 +86,13 @@ def block_summary(path, output: str = "dbs_bipolar") -> dict:
         summary = {"path": str(path), "status": _text(f.attrs["status"]), "code": _text(f.attrs["code"]),
                    "reason": _text(f.attrs["reason"]), "settings": json.loads(_text(f.attrs["settings"]) or "{}"),
                    "block": {k: (int(v) if k == "increment" else _text(v)) for k, v in f["block"].attrs.items()},
-                   "branches": {}, "missing": [], "end_ms": {}}
+                   "branches": {}, "missing": []}
         for stim, g in f["segments"].items():
             if output not in g:
                 summary["missing"].append(stim)
                 continue
             for branch, b in g[output].items():
                 summary["branches"][(stim, branch)] = _text(b.attrs["status"])
-                if summary["branches"][(stim, branch)] != "ok": #a failed branch's waveforms aren't measured
-                    continue
-                for condition, cg in b.items():
-                    n = cg["data"].shape[1]
-                    end = (float(cg.attrs["tmin"]) + (n - 1) / float(cg.attrs["fs"])) * 1000
-                    key = (branch, condition)
-                    summary["end_ms"][key] = max(end, summary["end_ms"].get(key, -np.inf))
     return summary
 
 
@@ -105,6 +116,43 @@ def _settings(summaries: list) -> dict:
     return chosen
 
 
+def _without_nan_tail(signal, times_ms):
+    #preprocess_dbs trims each lead (and ECoG strip) on its own, as hers: a lead that ends earlier than the other has a
+    #NaN tail in the block file. Measured over its own samples, as her tables hold them. A row NaN throughout (left
+    #out, with its reason) stays as it is
+    #NaN only: an infinite value is a fault the measures refuse, not padding, so it stays
+    kept = np.flatnonzero(~np.isnan(signal))
+    if len(kept) == 0:
+        return signal, times_ms
+    return signal[:kept[-1] + 1], times_ms[:kept[-1] + 1]
+
+
+def _excluded(rows: pd.DataFrame, exclusions) -> np.ndarray:
+    #True for the rows her hand exclusions drop: (study_id, depth, target, stimulating)
+    drop = np.zeros(len(rows), dtype=bool)
+    for study, depth, target, stimulating in exclusions:
+        drop |= ((rows["study_id"] == study) & (rows["depth"] == depth) & (rows["target"] == target)
+                 & (rows["stimulating"] == stimulating)).to_numpy()
+    return drop
+
+
+def _end_times(rows: pd.DataFrame) -> dict:
+    #coastline end per (study_id, stage, branch, condition): the latest time with a sample, over rows with any sample
+    ends = {}
+    for r in rows.to_dict("records"):
+        if (~np.isnan(r["_signal"])).any(): #tails are already off (_without_nan_tail); a NaN row has no end
+            key = (r["study_id"], r["stage"], r["branch"], r["condition"])
+            ends[key] = max(float(r["_times_ms"][-1]), ends.get(key, -np.inf))
+    return ends
+
+
+def _zscore_long(rows: pd.DataFrame) -> pd.DataFrame:
+    #_long with each channel keyed by its block too: a retake's channel is another channel, with its own zero
+    long = _long(rows)
+    long["stim_contact"] = long["block"].astype(str) + "/" + long["stim_contact"].astype(str)
+    return long
+
+
 def _erna_rows(block: dict, output: str, branches) -> pd.DataFrame:
     #one row per ERNA waveform of a block: labels, signal, times in ms
     rows = []
@@ -115,11 +163,12 @@ def _erna_rows(block: dict, output: str, branches) -> pd.DataFrame:
                 continue
             for condition, c in b["conditions"].items():
                 for channel, signal in zip(c["channels"], c["data"]):
+                    signal, times_ms = _without_nan_tail(signal, c["times"] * 1000)
                     rows.append({"study_id": labels["study_id"], "stage": labels.get("stage", ""),
                                  "increment": labels.get("increment"), "depth": labels.get("depth", ""),
                                  "block": labels["block"], "stim_contact": stim, "stim_lead": labels.get("stim_lead"),
                                  "branch": branch, "condition": condition, "channel": channel, "nave": c["nave"],
-                                 "fs": c["fs"], "_signal": signal, "_times_ms": c["times"] * 1000})
+                                 "fs": c["fs"], "_signal": signal, "_times_ms": times_ms})
     table = pd.DataFrame(rows)
     if table.empty:
         return table
@@ -152,11 +201,16 @@ def _measure(rows: pd.DataFrame, settings: dict, end_ms: dict, units: str) -> li
                         "nave": r["nave"], "units": units, **m})
             continue
         m = erna.erna_measures(r["_signal"], r["_times_ms"], r["fs"], max_peaks=int(settings["max_peaks"]))
+        end = end_ms.get((r["study_id"], r["stage"], r["branch"], r["condition"]))
+        if end is None: #no ERNA row of this condition has a sample, so nothing sets its end
+            m["coastline"] = np.nan
+            m["reason"] = m["reason"] or "coastline: no ERNA waveform of this condition has a sample to set its end"
+            out.append({**{k: r[k] for k in KEYS}, "target": r["target"], "stimulating": r["stimulating"],
+                        "nave": r["nave"], "units": units, **m})
+            continue
         try:
             m["coastline"] = erna.coastline_index(r["_signal"], r["_times_ms"], t1=t1, t2=t2,
-                                                  noise_ms=COASTLINE_NOISE_MS,
-                                                  end_ms=end_ms[(r["study_id"], r["stage"], r["branch"],
-                                                                 r["condition"])])
+                                                  noise_ms=COASTLINE_NOISE_MS, end_ms=end)
         except erna.UnmeasurableWaveform as error:
             m["coastline"] = np.nan
             m["reason"] = m["reason"] or f"coastline: {error}"
@@ -165,16 +219,18 @@ def _measure(rows: pd.DataFrame, settings: dict, end_ms: dict, units: str) -> li
     return out
 
 
-def merge_blocks(paths, output: str = "dbs_bipolar", echo=None) -> dict:
+def merge_blocks(paths, output: str = "dbs_bipolar", echo=None, exclusions=HAND_EXCLUSIONS) -> dict:
     """
     The ERNA measure tables of a set of block files (the module docstring has the steps)
     Input: paths: block files (one run's, from `erna run`), output: the waveform output measured (her pairs are in
-        dbs_bipolar), echo: a function given one line per subject as it finishes (print), or None
+        dbs_bipolar), echo: a function given one line per subject as it finishes (print), or None, exclusions: rows
+        dropped before anything is measured, (study_id, depth, target, stimulating) each; her hand exclusions by
+        default, () for none. Dropped rows are listed in "skipped"
     Returns: {
         "measures": one row per ERNA waveform and units ("V", then "z"): KEYS, target, stimulating, nave, units, then
             erna.erna_measures' columns and coastline. Sorted by KEYS and units
         "baselines": the z-score zero of each channel and ruler of each group: study_id, stage, branch, depth (the
-            group key, increment<k>_<depth>_<recording lead>), stim_contact, channel, zero, ruler
+            group key, increment<k>_<depth>_<recording lead>), block, stim_contact, channel, zero, ruler
         "skipped": what wasn't merged and why: path, study_id, block, stim_contact, branch, reason (SKIPPED_COLUMNS)
         "end_ms": the coastline end time used per (study_id, stage, branch, condition)
     }
@@ -183,14 +239,17 @@ def merge_blocks(paths, output: str = "dbs_bipolar", echo=None) -> dict:
         chosen (merge one run at a time), a measure window other than 3-20 ms, or when a subject's blocks disagree on
         its targets
     """
+    exclusions = tuple(exclusions) #read once per block, so an iterator would be used up by the first
     summaries = [block_summary(p, output) for p in paths]
     #one block once: a block listed twice (or two files of one block) would double its rows and its baseline weight
     seen = {}
     for s in summaries:
         key = (s["block"].get("study_id", ""), s["block"].get("stage", ""), s["block"].get("block", ""))
-        if s["status"] in ("done", "partial") and key in seen:
+        if s["status"] not in ("done", "partial"): #a refused file merges nothing, so it can't double a block
+            continue
+        if key in seen:
             raise ValueError(f"{key} is in {seen[key]} and {s['path']}: merge each block once")
-        seen.setdefault(key, s["path"])
+        seen[key] = s["path"]
     skipped = []
 
     def skip(s, reason, stim="", branch=""):
@@ -221,50 +280,60 @@ def merge_blocks(paths, output: str = "dbs_bipolar", echo=None) -> dict:
         key, value = s["block"]["study_id"], (s["block"].get("target1", ""), s["block"].get("target2", ""))
         if targets.setdefault(key, value) != value:
             raise ValueError(f"{key}'s blocks disagree on its targets ({targets[key]} and {value})")
-    #coastline end time: the latest time per subject, stage, branch and condition, over every measured waveform
     end_ms = {}
-    for s in usable:
-        b = s["block"]
-        measured = settings[b.get("stage", "")]["measure_branches"]
-        for (branch, condition), end in s["end_ms"].items():
-            if branch in measured:
-                key = (b["study_id"], b.get("stage", ""), branch, condition)
-                end_ms[key] = max(end, end_ms.get(key, -np.inf))
     measures, baselines = [], []
     partition = ["stage", "branch", "increment", "lead"] #one of her z-score tables: one lead in one increment
     for study in sorted({s["block"]["study_id"] for s in usable}):
         mine = sorted((s for s in usable if s["block"]["study_id"] == study), key=lambda s: s["path"])
-        #pass A: the single pulses of every block of this subject
-        singles = []
+        #this subject's ERNA waveforms, block by block, with the rows her hand exclusions drop marked
+        subject_rows = []
         for s in mine:
-            stage_settings = settings[s["block"].get("stage", "")]
-            rows = _erna_rows(read_block(s["path"]), output, stage_settings["measure_branches"])
+            rows = _erna_rows(read_block(s["path"]), output, settings[s["block"].get("stage", "")]["measure_branches"])
             if rows.empty:
                 skip(s, "no ERNA pair among its waveforms")
                 continue
+            subject_rows.append((s, rows, _excluded(rows, exclusions)))
+        #pass A: the single pulses of every block of this subject, the excluded rows too (her z-score comes first)
+        singles = []
+        for s, rows, _ in subject_rows:
+            stage_settings = settings[s["block"].get("stage", "")]
             singles.append(rows[rows["condition"] == stage_settings["zscore_baseline_condition"]])
         singles = pd.concat(singles, ignore_index=True) if singles else pd.DataFrame()
-        zeros = {}
+        zeros, subject_baselines = {}, []
         for key, part in (singles.groupby(partition) if not singles.empty else []):
             stage_settings = settings[key[0]]
-            means, sds = erna.zscore_baselines(_long(part), pre=tuple(stage_settings["zscore_pre_ms"]),
+            means, sds = erna.zscore_baselines(_zscore_long(part), pre=tuple(stage_settings["zscore_pre_ms"]),
                                                post_ms=stage_settings["zscore_post_ms"],
                                                baseline_condition=stage_settings["zscore_baseline_condition"])
             zeros[key] = (means, sds)
             table = means.rename("zero").reset_index().join(sds.rename("ruler"), on=["study_id", "depth"])
-            baselines.append(table.assign(stage=key[0], branch=key[1]))
+            table[["block", "stim_contact"]] = table["stim_contact"].str.rsplit("/", n=1, expand=True)
+            subject_baselines.append(table.assign(stage=key[0], branch=key[1]))
+        #her hand exclusions go now, before the end times and the measures; their channels' baseline rows go too
+        kept_rows, gone = [], set()
+        for s, rows, drop in subject_rows:
+            for stim, branch in sorted(set(zip(rows["stim_contact"][drop], rows["branch"][drop]))):
+                skip(s, "hand exclusion: rows of an excluded study, depth, target and stimulating status "
+                        "(hers by default, FASTER.m:339-342)", stim, branch)
+            gone |= set(rows.loc[drop, ["stage", "branch", "block", "stim_contact", "channel"]].itertuples(index=False,
+                                                                                                         name=None))
+            if not drop.all():
+                kept_rows.append((s, rows[~drop].reset_index(drop=True)))
+        for table in subject_baselines:
+            keys = table[["stage", "branch", "block", "stim_contact", "channel"]].itertuples(index=False, name=None)
+            baselines.append(table[[k not in gone for k in keys]])
+        #coastline end times, from the rows measured
+        for _, rows in kept_rows:
+            for key, end in _end_times(rows).items():
+                end_ms[key] = max(end, end_ms.get(key, -np.inf))
         #pass B: every ERNA waveform, raw then z-scored
-        for s in mine:
+        for s, rows in kept_rows:
             stage = s["block"].get("stage", "")
-            rows = _erna_rows(read_block(s["path"]), output, settings[stage]["measure_branches"])
-            if rows.empty:
-                continue
-            rows = rows.reset_index(drop=True)
             measures += _measure(rows, settings[stage], end_ms, "V")
             for key, part in rows.groupby(partition):
                 part = part.reset_index(drop=True)
                 if key in zeros:
-                    z = erna.apply_zscore(_long(part), zeros[key])
+                    z = erna.apply_zscore(_zscore_long(part), zeros[key])
                     by_row = z.groupby("_row", sort=True)
                     part["_signal"] = [g["value_z"].to_numpy() for _, g in by_row]
                     #a channel or depth with no baseline: its z rows say so instead of a generic "NaN" reason
@@ -280,12 +349,13 @@ def merge_blocks(paths, output: str = "dbs_bipolar", echo=None) -> dict:
     measure_table = pd.DataFrame(measures)
     if not measure_table.empty:
         measure_table = measure_table.sort_values(KEYS + ["units"], kind="stable").reset_index(drop=True)
-    baseline_table = (pd.concat(baselines, ignore_index=True)[["study_id", "stage", "branch", "depth", "stim_contact",
-                                                               "channel", "zero", "ruler"]]
-                      .sort_values(["study_id", "stage", "branch", "depth", "stim_contact", "channel"])
+    baseline_table = (pd.concat(baselines, ignore_index=True)[["study_id", "stage", "branch", "depth", "block",
+                                                               "stim_contact", "channel", "zero", "ruler"]]
+                      .sort_values(["study_id", "stage", "branch", "depth", "block", "stim_contact", "channel"])
                       .reset_index(drop=True) if baselines else pd.DataFrame())
     end_table = pd.DataFrame([{"study_id": k[0], "stage": k[1], "branch": k[2], "condition": k[3], "end_ms": v}
-                              for k, v in sorted(end_ms.items())])
+                              for k, v in sorted(end_ms.items())],
+                             columns=["study_id", "stage", "branch", "condition", "end_ms"])
     skipped_table = (pd.DataFrame(skipped, columns=SKIPPED_COLUMNS).sort_values(SKIPPED_COLUMNS[:5])
                      .reset_index(drop=True))
     return {"measures": measure_table, "baselines": baseline_table, "skipped": skipped_table, "end_ms": end_table}
