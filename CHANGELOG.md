@@ -18,6 +18,10 @@ Accuracy review (F2, 2026-12-10):
 - `crosstalk`: a lead that ends earlier than the other (preprocess_dbs now trims each crosstalk lead on its own) is
   measured over its own samples, as merge: its NaN tail is dropped before the measures, the z baselines and the
   waveform table
+- Guards from Carbon r7 (no current block affected): `merge` gives z rows the no-ruler reason when the ruler is 0
+  (every baseline sample equal) and no longer crashes when no single-pulse sample falls in either z window;
+  `erna.select_erna_signals`' docstring said stage 2 shares stage 1's pair names (it doesn't: only 8-567 would
+  match on a stage 2 table)
 
 ## 0.3.0 (crosstalk, cortical and stage 2 tables)
 

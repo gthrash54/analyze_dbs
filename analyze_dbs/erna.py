@@ -594,9 +594,11 @@ def select_erna_signals(table, targets, leads=('lead1','lead2')):
     Built for her increment blocks, where every waveform comes from one stimulated lead. A waveform with both leads
     stimulated at once (e.g. a crosstalk or induction protocol) can't be described by one stim_lead, and rest rows
     (no stimulation, so no stim_lead) are refused.
-    Channel names are preprocess_dbs's for both stages (stage 1 TDT and stage 2 BrainVision): lead1_c3-lead1_c2 =
-    c3 - c2. Her stage 1 names have the same sign. Her stage 2 (BrainVision) names have the opposite sign for the 6
-    horizontal pairs (2_3 = c2 - c3), so a comparison with her stage 2 outputs has to flip them.
+    Channel names are preprocess_dbs's stage 1 names (TDT): lead1_c3-lead1_c2 = c3 - c2, the same sign as hers.
+    preprocess_dbs names stage 2 (BrainVision) pairs her stage 2 way round (lead1_c2-lead1_c3 = c2 - c3,
+    stage2.rereference_stage2), so on a stage 2 table only 8-567 matches here and the 6 horizontal pairs are dropped:
+    stage 2 measures need their own pair list (not built yet: its measure window is still open). Corrected
+    2026-12-11 (Carbon r7#2): this said both stages used the stage 1 names.
     Differences from her code:
     - channel names are this pipeline's (lead1_c3-lead1_c2 for her dbs_3_2, lead1_c8-lead1_c567 for her dbs_8_567).
       The sign is the same (first contact minus second). The lead comes from the channel name, hers from the file's
