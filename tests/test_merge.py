@@ -6,7 +6,13 @@ import pandas as pd
 import pytest
 
 from analyze_dbs import erna
-from analyze_dbs.merge import KEYS, block_summary, merge_blocks
+from analyze_dbs.merge import (
+    KEYS,
+    WAVEFORM_COLUMNS,
+    block_summary,
+    increment_waveforms,
+    merge_blocks,
+)
 
 block_file = pytest.importorskip("preprocess_dbs.block_file") #the block files are written by preprocess_dbs
 
@@ -336,3 +342,116 @@ def test_no_baseline_sample_at_all_is_not_a_crash(tmp_path, monkeypatch):
     z = out["measures"][out["measures"]["units"] == "z"]
     assert out["baselines"].empty and len(z)
     assert (z["reason"] == "z units: no single-pulse baseline for this channel").all()
+
+
+def test_waveforms_are_the_block_signals_in_mV(paths):
+    w = increment_waveforms(paths)
+    assert list(w.columns) == WAVEFORM_COLUMNS
+    #de-artifacted by default: single (2500, then 2700 samples) and pp1.8 (2300) on the 2 ERNA pairs of each block
+    assert len(w) == 2 * (2500 + 2300) + 2 * (2700 + 2300)
+    assert set(w["channel"]) == {ERNA_A, ERNA_B} and set(w["branch"]) == {"deartifacted"}
+    assert list(w["block"].drop_duplicates()) == ["increment1_depth1", "increment1_depth2"] #the sorted paths' order
+    pd.testing.assert_frame_equal(increment_waveforms(paths[::-1]), w) #whatever order they are given in
+    #one waveform per measured row: both branches' keys are the raw measure table's
+    both = pd.concat([w, increment_waveforms(paths, branch="not_deartifacted")])
+    measured = merge_blocks(paths)["measures"]
+    measured = measured[measured["units"] == "V"]
+    assert set(both[KEYS].itertuples(index=False, name=None)) == set(measured[KEYS].itertuples(index=False, name=None))
+    one = w[(w["block"] == "increment1_depth1") & (w["condition"] == "single") & (w["channel"] == ERNA_A)]
+    #the fixture's own signal (level 10 uV, seed 0), in mV, on the block file's time axis
+    np.testing.assert_allclose(one["value_mV"], _signal(2500, 10e-6, 2e-6, 50e-6, 0) * 1000, rtol=1e-12)
+    np.testing.assert_allclose(one["time_ms"], (np.arange(2500) - T0) / FS * 1000, rtol=1e-9, atol=1e-9)
+    labels = one.iloc[0]
+    assert (labels["study_id"], labels["stage"], labels["increment"], labels["depth"], labels["stim_contact"],
+            labels["lead"], labels["target"], bool(labels["stimulating"]), labels["nave"]) == \
+        ("uh9001", "stage1", 1, "depth1", "stim2", "lead1", "stn", True, 20)
+
+
+def test_waveforms_are_picked_by_condition_channel_stim_and_branch(paths):
+    single = increment_waveforms(paths, conditions=["single"], channels=[ERNA_B])
+    assert set(single["condition"]) == {"single"} and set(single["channel"]) == {ERNA_B}
+    assert len(single) == 2500 + 2700
+    #a bare name is one name, not its letters
+    pd.testing.assert_frame_equal(increment_waveforms(paths, conditions="single", channels=ERNA_B), single)
+    other = increment_waveforms(paths, branch="not_deartifacted")
+    assert set(other["condition"]) == {"single"} and set(other["branch"]) == {"not_deartifacted"}
+    nothing = increment_waveforms(paths, stims=["stim3"])
+    assert nothing.empty and list(nothing.columns) == WAVEFORM_COLUMNS
+
+
+def test_a_finished_branch_is_given_even_when_the_profile_does_not_measure_it(tmp_path):
+    #the one difference in which rows: merge measures the profile's measure_branches, a plot can ask for any that
+    #finished
+    paths = _write(tmp_path, _result("increment1_depth1", 1, settings={**SETTINGS,
+                                                                       "measure_branches": ["deartifacted"]}))
+    assert set(merge_blocks(paths)["measures"]["branch"]) == {"deartifacted"}
+    other = increment_waveforms(paths, branch="not_deartifacted")
+    assert set(other["branch"]) == {"not_deartifacted"} and len(other) == 2 * 2500
+
+
+def test_waveforms_leave_out_what_merge_does_not_read(tmp_path):
+    #a left-out channel (all NaN) has no rows, and a lead's NaN tail is dropped, as in the measures
+    cut = _result("increment1_depth1", 1)
+    data = cut["segments"]["stim2"]["cleaned"]["dbs_bipolar"]["deartifacted"]["single"].data
+    data[1] = np.nan
+    data[0, -100:] = np.nan
+    #a branch that didn't finish gives nothing; a refused file and another profile's file are passed over
+    unfinished = _result("increment1_depth2", 1, branch_status="[E501] no refractory pair")
+    refused = _result("increment1_depth3", 1, status="refused")
+    crosstalk = _result("increment1_depth9", 1) #a file of another profile, whatever its name
+    crosstalk["run"]["profile"] = "crosstalk"
+    paths = _write(tmp_path, cut, unfinished, refused, crosstalk)
+    w = increment_waveforms(paths, conditions="single")
+    assert set(w["block"]) == {"increment1_depth1", "increment1_depth2"}
+    first = w[w["block"] == "increment1_depth1"]
+    assert set(first["channel"]) == {ERNA_A} and len(first) == 2400 and first["value_mV"].notna().all()
+    assert set(increment_waveforms(paths, branch="not_deartifacted")["block"]) == {"increment1_depth1"}
+    #a block given twice is refused, as merge_blocks
+    again = block_file.write_block(_result("increment1_depth1", 1), tmp_path / "copy.h5")
+    with pytest.raises(ValueError, match="give each block once"):
+        increment_waveforms(paths + [again])
+    with pytest.raises(ValueError, match="merge each block once"):
+        merge_blocks(paths[:1] + [again])
+
+
+def test_waveforms_drop_her_hand_exclusions_like_the_measures(tmp_path):
+    gone, kept = _result("increment1_depth4", 1, seed=5), _result("increment1_depth1", 1)
+    for r in (gone, kept):
+        r["block"]["study_id"] = "uh3004"
+    paths = _write(tmp_path, gone, kept)
+    assert set(increment_waveforms(paths)["block"]) == {"increment1_depth1"}
+    assert set(increment_waveforms(paths, exclusions=())["block"]) == {"increment1_depth1", "increment1_depth4"}
+    assert set(increment_waveforms(paths)["block"]) == set(merge_blocks(paths)["measures"]["block"])
+
+
+def test_a_z_waveform_comes_from_the_baselines_table(paths):
+    #the docstring's recipe: (value - zero) / ruler with the channel's baseline row gives the waveform the z measures
+    #were taken from
+    merged = merge_blocks(paths)
+    key = {"block": "increment1_depth1", "stim_contact": "stim2", "branch": "deartifacted", "channel": ERNA_A}
+
+    def row(table, **more):
+        mask = np.logical_and.reduce([table[k] == v for k, v in {**key, **more}.items()])
+        assert mask.sum() == 1
+        return table[mask].iloc[0]
+    base = row(merged["baselines"])
+    w = increment_waveforms(paths[:1], conditions="pp1.8", channels=ERNA_A)
+    z = (w["value_mV"].to_numpy() / 1000 - base["zero"]) / base["ruler"]
+    mine = erna.erna_measures(z, w["time_ms"].to_numpy(), FS)
+    theirs = row(merged["measures"], condition="pp1.8", units="z")
+    assert mine["rms"] == pytest.approx(theirs["rms"], rel=1e-9)
+    assert mine["latencies_1"] == pytest.approx(theirs["latencies_1"], rel=1e-9)
+    #and for every waveform of both blocks and both branches, joined on the docstring's six columns: a wrong zero or
+    #ruler (another block's, another channel's) would change the RMS
+    join = ["study_id", "stage", "branch", "block", "stim_contact", "channel"]
+    waves = pd.concat([increment_waveforms(paths, branch=b) for b in ("deartifacted", "not_deartifacted")])
+    waves = waves.merge(merged["baselines"][join + ["zero", "ruler"]], on=join, how="left", validate="many_to_one")
+    assert waves["zero"].notna().all() and waves["ruler"].notna().all()
+    waves["z"] = (waves["value_mV"] / 1000 - waves["zero"]) / waves["ruler"]
+    z_rows = merged["measures"][merged["measures"]["units"] == "z"].set_index(KEYS)["rms"]
+    checked = 0
+    for key, one in waves.groupby(KEYS, sort=False):
+        mine = erna.erna_measures(one["z"].to_numpy(), one["time_ms"].to_numpy(), FS)["rms"]
+        assert mine == pytest.approx(z_rows.loc[key], rel=1e-9)
+        checked += 1
+    assert checked == len(z_rows) == 12

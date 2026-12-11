@@ -27,10 +27,13 @@ INDEX_COLUMNS = ["study_id", "block", "stim_lead", "stim", "output", "branch", "
 SKIPPED_COLUMNS = ["path", "study_id", "block", "reason"]
 
 
-def _readable(paths):
-    #(path, block) of each stage 2 file, refusing a recording given twice; other profiles and refused ones skipped
-    seen, out, skipped = {}, [], []
+def _readable(paths, skipped: list):
+    #yields (path, block) of each stage 2 file, refusing a recording given twice; other profiles and refused ones are
+    #added to skipped. One file is read per step, so memory holds the recording being read and what the caller still
+    #holds of the one or two before it, never every file's (the stage 2 block files are several GB together)
+    seen = {}
     for path in sorted(map(str, paths)):
+        block = None #this function's hold on the file before goes before the next file is read
         block = read_block(path)
         labels = block["block"]
         where = {"path": path, "study_id": labels.get("study_id", ""), "block": labels.get("block", "")}
@@ -46,8 +49,7 @@ def _readable(paths):
         seen[key] = path
         if block["status"] == "partial":
             skipped.append({**where, "reason": f"partial: {block['reason']}"})
-        out.append((path, block))
-    return out, skipped
+        yield path, block
 
 
 def _walk(block):
@@ -68,9 +70,8 @@ def stage2_index(paths) -> dict:
     Raises ValueError for a recording in two stage 2 files that aren't refused (a refused copy is listed in skipped,
         whichever file name sorts first)
     """
-    rows = []
-    readable, skipped = _readable(paths)
-    for _, block in readable:
+    rows, skipped = [], []
+    for _, block in _readable(paths, skipped):
         labels = block["block"]
         for stim, output, branch, status, condition, c in _walk(block):
             left = [f"{ch}: {w}" for ch, w in zip(c["channels"], c.get("left_out", [])) if w]
@@ -92,11 +93,12 @@ def stage2_waveforms(paths, output="dbs_bipolar", branch="deartifacted", conditi
         "pair_isi2"], ["lead1_c3-lead1_c4"], ["stim3"])
     Returns: study_id, block, stim_lead, stim, output, branch, condition, nave, channel, time_ms, value_mV. A channel
         left out (all NaN) has no rows
-    The full set (every run, condition and channel) is hundreds of millions of samples: pick what is needed
+    One block file is read at a time, and the conditions, channels and stims asked for are picked before any row is
+    made. The full set (every run, condition and channel) is hundreds of millions of samples: pick what is needed
     Raises ValueError for a recording given twice, as stage2_index
     """
     parts = []
-    for _, block in _readable(paths)[0]:
+    for _, block in _readable(paths, []):
         labels = block["block"]
         for stim, out_name, branch_name, _, condition, c in _walk(block):
             if out_name != output or branch_name != branch or (conditions is not None and condition not in conditions) \
