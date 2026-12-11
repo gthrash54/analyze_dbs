@@ -15,6 +15,9 @@ Accuracy review (F2, 2026-12-10):
 - `crosstalk`: the duplicate-block check ignores refused files and other profiles, as cortical and stage 2 (merge skips
   refused files the same way)
   (a refused copy whose name sorted first stopped the table); `crosstalk_waveforms` refuses a block given twice
+- `crosstalk`: a lead that ends earlier than the other (preprocess_dbs now trims each crosstalk lead on its own) is
+  measured over its own samples, as merge: its NaN tail is dropped before the measures, the z baselines and the
+  waveform table
 
 ## 0.3.0 (crosstalk, cortical and stage 2 tables)
 

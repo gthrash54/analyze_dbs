@@ -44,6 +44,7 @@ import pandas as pd
 
 from analyze_dbs import erna
 from analyze_dbs.blocks import read_block
+from analyze_dbs.merge import _without_nan_tail
 from analyze_dbs.release import _volt_columns
 
 #which leads' voices fire, by the condition's suffix (voice A = lead 1, B = lead 2)
@@ -76,7 +77,8 @@ def _rows(block: dict, output: str, every_channel: bool = False) -> list:
     """
     One dict per waveform of a finished crosstalk block: LABELS, "fs", "_signal" (volts), "_times_ms". Only her ERNA
     pairs (erna.ERNA_PAIRS) on both leads unless every_channel. A channel that is all NaN (left out by
-    post-processing) is not a row
+    post-processing) is not a row. A lead that ends earlier than the other (each lead is trimmed on its own) loses its
+    NaN tail, so it is measured over its own samples, as stage 1 (merge)
     """
     labels = block["block"]
     targets = {"lead1": str(labels.get("target1", "")).lower(), "lead2": str(labels.get("target2", "")).lower()}
@@ -93,11 +95,12 @@ def _rows(block: dict, output: str, every_channel: bool = False) -> list:
                 if (not every_channel and channel not in wanted) or not np.isfinite(signal).any():
                     continue
                 lead = channel.split("_")[0]
+                signal, times_ms = _without_nan_tail(np.asarray(signal, float), c["times"] * 1000)
                 rows.append({"study_id": labels.get("study_id", ""), "block": labels.get("block", ""),
                              "condition": condition, "pulse": pulse, "channel": channel, "lead": lead,
                              "target": targets.get(lead, ""), "voices": VOICES[variant],
                              "lead_fires": lead in LEADS_FIRING[variant], "nave": c["nave"], "fs": c["fs"],
-                             "_signal": np.asarray(signal, float), "_times_ms": c["times"] * 1000})
+                             "_signal": signal, "_times_ms": times_ms})
     return rows
 
 

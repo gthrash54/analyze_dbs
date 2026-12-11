@@ -97,6 +97,35 @@ def test_a_left_out_pair_is_not_a_row(monkeypatch):
     assert list(m["channel"]) == ["lead1_c6-lead1_c5"]
 
 
+def test_a_lead_that_ends_earlier_is_measured_over_its_own_samples(monkeypatch):
+    #preprocess_dbs trims each lead on its own, so a lead that ends earlier has a NaN tail in the block file: it is
+    #measured (coastline's noise window, the z post window) as if the tail weren't there, and has no NaN sample rows
+    import numpy as np
+    fs = 24414.0625
+    times = np.arange(-round(0.002 * fs), round(0.040 * fs)) / fs
+    wave = np.sin(2 * np.pi * 250 * times) * 1e-4 * np.exp(-times / 0.02) + 1e-6 * np.cos(2 * np.pi * 900 * times)
+    short = round(0.030 * fs) #lead 2 ends 10 ms earlier
+    tailed = wave.copy()
+    tailed[short:] = np.nan
+
+    def block(data2, times2):
+        conditions = {"single_2": {"times": times2, "fs": fs, "nave": 15, "channels": ["lead2_c6-lead2_c5"],
+                                   "data": data2[None, :]}}
+        return {"block": {"study_id": "synthetic", "block": "crosstalk", "target1": "STN", "target2": "GPi"},
+                "provenance": {"profile": "crosstalk", "settings": {"max_peaks": 8}}, "status": "done",
+                "segments": {"crosstalk": {"outputs": {"dbs_bipolar": {"not_deartifacted": {
+                    "status": "ok", "conditions": conditions}}}}}}
+    monkeypatch.setattr(crosstalk, "read_block", lambda path: block(tailed, times))
+    with_tail = crosstalk.crosstalk_measures(["x.h5"], baseline="own_voice")
+    waves = crosstalk.crosstalk_waveforms(["x.h5"])
+    monkeypatch.setattr(crosstalk, "read_block", lambda path: block(wave[:short], times[:short]))
+    cut = crosstalk.crosstalk_measures(["x.h5"], baseline="own_voice")
+    pd.testing.assert_frame_equal(with_tail["measures"], cut["measures"])
+    pd.testing.assert_frame_equal(with_tail["baselines"], cut["baselines"])
+    assert with_tail["measures"]["reason"].eq("").all() and np.isfinite(with_tail["measures"]["coastline"]).all()
+    assert len(waves) == short and waves["value_mV"].notna().all()
+
+
 @pytest.fixture(scope="module")
 def zscored(tables):
     _, folder = tables
