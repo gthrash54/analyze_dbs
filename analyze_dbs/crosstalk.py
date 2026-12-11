@@ -141,13 +141,17 @@ def _baselines(rows: list, baseline: str, pre, post_ms) -> tuple:
     return zeros, rulers, missing
 
 
-def _readable(paths):
-    #(path, block, where) of each crosstalk file, refusing a block given twice; other profiles and refused blocks come
-    #back skipped. Only files that will be read enter the check, as cortical and stage2 (merge.merge_blocks skips
-    #refused files the same way): a refused copy reads nothing, so it can't double a block, and the answer doesn't
-    #depend on which file name sorts first
-    seen, out, skipped = {}, [], []
+def _readable(paths, skipped: list):
+    #yields (path, block, where) of each crosstalk file, refusing a block given twice; other profiles and refused
+    #blocks are added to skipped. Only files that will be read enter the check, as cortical and stage2
+    #(merge.merge_blocks skips refused files the same way): a refused copy reads nothing, so it can't double a block,
+    #and the answer doesn't depend on which file name sorts first
+    #One file is read per step, so memory holds the block being read and what the caller still holds of the one or
+    #two before it, never every file's. A second fault (an unreadable file, a duplicate) later in the list is met
+    #only when its turn comes
+    seen = {}
     for path in sorted(map(str, paths)):
+        block = None #this function's hold on the file before goes before the next file is read
         block = read_block(path)
         labels = block["block"]
         where = {"path": path, "study_id": labels.get("study_id", ""), "block": labels.get("block", "")}
@@ -161,8 +165,7 @@ def _readable(paths):
         if key in seen:
             raise ValueError(f"{key} is in {seen[key]} and {path}: give each block once")
         seen[key] = path
-        out.append((path, block, where))
-    return out, skipped
+        yield path, block, where
 
 
 def crosstalk_measures(paths, output: str = "dbs_bipolar", baseline=None, pre=ZSCORE_PRE_MS,
@@ -184,9 +187,8 @@ def crosstalk_measures(paths, output: str = "dbs_bipolar", baseline=None, pre=ZS
     """
     if baseline is not None and baseline not in BASELINES:
         raise ValueError(f"baseline must be None or one of {sorted(BASELINES)}, not {baseline!r}")
-    measures, baselines = [], []
-    readable, skipped = _readable(paths) #one block once: a block given twice would double its rows
-    for path, block, where in readable:
+    measures, baselines, skipped = [], [], []
+    for path, block, where in _readable(paths, skipped): #one block once: given twice, its rows would double
         rows = _rows(block, output)
         if not rows:
             skipped.append({**where, "reason": f"no finished not-de-artifacted {output} waveform of an ERNA pair"})
@@ -223,10 +225,12 @@ def crosstalk_waveforms(paths, output: str = "dbs_bipolar", conditions=None, cha
         conditions: condition names to keep (e.g. ["single_1", "pp17_3"]; a burst's name keeps all its pulses), None
         for all; channels: None for her ERNA pairs, "all" for every channel of the output, or a list of channel names
     Returns: LABELS, time_ms (0 as in the module docstring), value_mV. A channel left out (all NaN) has no rows
+    One block file is read at a time. All the waveforms of one block together are millions of rows: pick what is
+    needed
     Raises ValueError for a block given twice, as crosstalk_measures
     """
     parts = []
-    for _, block, _ in _readable(paths)[0]:
+    for _, block, _ in _readable(paths, []):
         for r in _rows(block, output, every_channel=channels is not None):
             if conditions is not None and r["condition"] not in conditions:
                 continue

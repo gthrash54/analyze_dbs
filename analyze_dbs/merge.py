@@ -44,6 +44,8 @@ the end times and pass B. Their baseline rows are left out of the baselines tabl
 
 Units: the measures are in the block files' units (volts) for units "V", in baseline SDs for units "z". The release
 tables convert volts to mV (C6).
+
+increment_waveforms(paths) gives the same ERNA waveforms as one long table in mV, one row per sample, for plots.
 """
 import json
 
@@ -60,6 +62,8 @@ MERGE_SETTINGS = ("measure_branches", "max_peaks", "measure_window_ms", "zscore_
 #coastline noise window: the last 7 ms of the epoch (her stage 1 choice; erna.coastline_index's default)
 COASTLINE_NOISE_MS = 7.0
 KEYS = ["study_id", "stage", "increment", "depth", "block", "stim_contact", "lead", "branch", "condition", "channel"]
+WAVEFORM_COLUMNS = KEYS + ["target", "stimulating", "nave", "time_ms", "value_mV"]
+PROFILE = "stage1" #the profile of the increment block files (crosstalk blocks are stage 1 too, with their own profile)
 SKIPPED_COLUMNS = ["path", "study_id", "block", "stim_contact", "branch", "reason"]
 #her hand exclusions (incrementingExperiment_pull_wave_parameters_FASTER.m:339-342): (study_id, depth, target,
 #stimulating). Her depth is the depth label alone, so every increment at that depth is matched
@@ -75,8 +79,8 @@ def block_summary(path, output: str = "dbs_bipolar") -> dict:
     """
     What a block file holds, without its waveforms
     Input: path: a block file (version BLOCK_FILE_VERSION), output: the waveform output to look at
-    Returns: {"path", "status", "code", "reason", "block": the /block labels, "settings": the profile's settings,
-        "branches": {(stim_contact, branch): status}, "missing": [segments without the output]}
+    Returns: {"path", "status", "code", "reason", "profile", "block": the /block labels, "settings": the profile's
+        settings, "branches": {(stim_contact, branch): status}, "missing": [segments without the output]}
     Raises ValueError for a file of another block file version (blocks.read_block's rule)
     """
     with h5py.File(path, "r") as f:
@@ -84,7 +88,8 @@ def block_summary(path, output: str = "dbs_bipolar") -> dict:
         if version is None or float(version) != BLOCK_FILE_VERSION:
             raise ValueError(f"{path} has block_file_version {version!r}; this merge reads {BLOCK_FILE_VERSION} only")
         summary = {"path": str(path), "status": _text(f.attrs["status"]), "code": _text(f.attrs["code"]),
-                   "reason": _text(f.attrs["reason"]), "settings": json.loads(_text(f.attrs["settings"]) or "{}"),
+                   "reason": _text(f.attrs["reason"]), "profile": _text(f.attrs.get("profile", "")),
+                   "settings": json.loads(_text(f.attrs["settings"]) or "{}"),
                    "block": {k: (int(v) if k == "increment" else _text(v)) for k, v in f["block"].attrs.items()},
                    "branches": {}, "missing": []}
         for stim, g in f["segments"].items():
@@ -94,6 +99,18 @@ def block_summary(path, output: str = "dbs_bipolar") -> dict:
             for branch, b in g[output].items():
                 summary["branches"][(stim, branch)] = _text(b.attrs["status"])
     return summary
+
+
+def _each_block_once(summaries: list, verb: str) -> None:
+    #one block once: a block listed twice (or two files of one block) would double its rows and its baseline weight
+    seen = {}
+    for s in summaries:
+        key = (s["block"].get("study_id", ""), s["block"].get("stage", ""), s["block"].get("block", ""))
+        if s["status"] not in ("done", "partial"): #a refused file gives nothing, so it can't double a block
+            continue
+        if key in seen:
+            raise ValueError(f"{key} is in {seen[key]} and {s['path']}: {verb} each block once")
+        seen[key] = s["path"]
 
 
 def _settings(summaries: list) -> dict:
@@ -241,15 +258,7 @@ def merge_blocks(paths, output: str = "dbs_bipolar", echo=None, exclusions=HAND_
     """
     exclusions = tuple(exclusions) #read once per block, so an iterator would be used up by the first
     summaries = [block_summary(p, output) for p in paths]
-    #one block once: a block listed twice (or two files of one block) would double its rows and its baseline weight
-    seen = {}
-    for s in summaries:
-        key = (s["block"].get("study_id", ""), s["block"].get("stage", ""), s["block"].get("block", ""))
-        if s["status"] not in ("done", "partial"): #a refused file merges nothing, so it can't double a block
-            continue
-        if key in seen:
-            raise ValueError(f"{key} is in {seen[key]} and {s['path']}: merge each block once")
-        seen[key] = s["path"]
+    _each_block_once(summaries, "merge")
     skipped = []
 
     def skip(s, reason, stim="", branch=""):
@@ -362,3 +371,57 @@ def merge_blocks(paths, output: str = "dbs_bipolar", echo=None, exclusions=HAND_
     skipped_table = (pd.DataFrame(skipped, columns=SKIPPED_COLUMNS).sort_values(SKIPPED_COLUMNS[:5])
                      .reset_index(drop=True))
     return {"measures": measure_table, "baselines": baseline_table, "skipped": skipped_table, "end_ms": end_table}
+
+
+def _block_waveforms(path, output: str, branch: str, wanted: dict, exclusions):
+    #one block file's part of increment_waveforms' table, or None when nothing of it is asked for. In its own function
+    #so that nothing of the block is still held when the next file is read
+    rows = _erna_rows(read_block(path), output, (branch,))
+    if rows.empty:
+        return None
+    keep = ~_excluded(rows, exclusions) & rows["_signal"].map(lambda v: bool(np.isfinite(v).any())).to_numpy()
+    for column, names in wanted.items():
+        keep &= rows[column].isin(names).to_numpy()
+    rows = rows[keep]
+    if rows.empty:
+        return None
+    lengths = rows["_signal"].map(len).to_numpy()
+    part = rows[WAVEFORM_COLUMNS[:-2]].loc[rows.index.repeat(lengths)].reset_index(drop=True)
+    part["time_ms"] = np.concatenate(rows["_times_ms"].to_list())
+    part["value_mV"] = np.concatenate(rows["_signal"].to_list()) * 1000
+    return part
+
+
+def increment_waveforms(paths, output: str = "dbs_bipolar", branch: str = "deartifacted", conditions=None,
+                        channels=None, stims=None, exclusions=HAND_EXCLUSIONS) -> pd.DataFrame:
+    """
+    The averaged ERNA waveforms of stage 1 increment block files as one long table, for plots: one row per sample
+    Input: paths: block files (refused files and other profiles' files are passed over); output: as merge_blocks;
+        branch: "deartifacted" or "not_deartifacted"; conditions, channels, stims: None for all, or a name or a list
+        of names (e.g. ["single", "burst_10"], ["lead1_c3-lead1_c2"], ["stim3"]); exclusions: as merge_blocks (her
+        hand exclusions by default, () for none)
+    Returns: WAVEFORM_COLUMNS: KEYS, target, stimulating, nave, time_ms (0 = the artifact peak, as the measures),
+        value_mV. Rows follow the sorted paths, then each block file's own order
+    The waveforms are read as merge_blocks reads them: her ERNA pairs (erna.select_erna_signals) of the segments
+    whose branch finished, without a shorter lead's NaN tail, her hand exclusions dropped. A partial block gives the
+    segments it has. Two differences from the measure table: the branch asked for is given whenever it finished, also
+    one the profile doesn't measure (measure_branches), and a channel with no finite sample (left out) has no rows
+    here, where the measure table keeps its row with the reason
+    No z units here. merge_blocks z-scores a waveform as (value - zero) / ruler with the zero and ruler of its row of
+    the baselines table (the row with the same study_id, stage, branch, block, stim_contact and channel), all three
+    in the same units: merge_blocks' baselines are in volts (so value_mV / 1000), the release's baselines_mV.csv in mV
+    One block file is read at a time, and its rows are picked before their samples are spread out into the table.
+    All the waveforms of one block together are millions of rows: pick what is needed
+    Raises ValueError for a block given twice, as merge_blocks. Every file's labels are read first (block_summary),
+        so a file that isn't a block file raises too
+    """
+    exclusions = tuple(exclusions)
+    wanted = {column: ([names] if isinstance(names, str) else list(names))
+              for column, names in (("condition", conditions), ("channel", channels), ("stim_contact", stims))
+              if names is not None}
+    summaries = [s for s in (block_summary(p, output) for p in sorted(map(str, paths)))
+                 if s["status"] in ("done", "partial") and s["profile"] == PROFILE]
+    _each_block_once(summaries, "give")
+    parts = [_block_waveforms(s["path"], output, branch, wanted, exclusions) for s in summaries]
+    parts = [part for part in parts if part is not None]
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=WAVEFORM_COLUMNS)

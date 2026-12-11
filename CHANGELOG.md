@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+Waveform tables for plots (2026-12-11):
+- `merge.increment_waveforms`: the stage 1 increment ERNA waveforms as one long table in mV, one row per sample, for
+  plots, as crosstalk, cortical and stage 2 already had. Picked by branch, condition, channel and stim contact before
+  the samples are spread out. The waveforms are read as `merge_blocks` reads them (her ERNA pairs, her hand
+  exclusions dropped, no NaN tail), with two differences: any branch that finished can be asked for, also one the
+  profile doesn't measure, and a left-out channel (no finite sample) has no rows. No z units: the docstring says how
+  a z waveform comes from the baselines table
+- `crosstalk`, `cortical`, `stage2`: the table and waveform functions read one block file at a time. They held every
+  file's block until the end, which for the stage 2 files is several GB. The tables are the same. With two faults
+  in one list (say a duplicate and a file with a setting missing), the one met first in path order is now the one
+  raised; before, a duplicate was always found first
+- `merge.block_summary` also returns the file's profile
+
 Accuracy review (F2, 2026-12-10):
 - `merge`: the coastline end is the latest time with a sample over the ERNA rows actually measured (it counted every
   row of the output, NaN rows and non-ERNA pairs too); a condition with no such sample gets a NaN coastline with a

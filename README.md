@@ -72,3 +72,21 @@ left out. Time 0 is the pulse marker (her TTL), 1 ms after the epoch start; a pa
 timed from its first pulse, and its de-artifacted one is the test pulse's response after template alignment (the
 module docstring has the details). Rest starts at 0 on its first kept sample. No measures or z-scores yet: the stage 2
 measure window and z baseline aren't chosen.
+
+## Waveform tables for plots
+
+Each kind of recording has a function that gives its averaged waveforms as one long table, one row per sample, in mV:
+`merge.increment_waveforms` (UH stage 1 increment blocks: her ERNA pairs, read as `merge_blocks` reads them),
+`crosstalk.crosstalk_waveforms`, `cortical.cortical_waveforms` and `stage2.stage2_waveforms`.
+
+```python
+from analyze_dbs.merge import increment_waveforms
+
+waves = increment_waveforms(paths, conditions=["single", "burst_10"], stims=["stim3"])  # de-artifacted by default
+```
+
+Pick what is needed in the call (each function's docstring lists what it can pick by: conditions, channels, stim
+contacts, branch or outputs). All the waveforms of one increment block together are millions of rows, and a cohort
+does not fit in memory as one table. The functions read one block file at a time. A stimulation waveform starts
+before its pulse and holds what is left of the artifact, which can be far larger than the ERNA, so a plot needs its
+own time window and y limits.

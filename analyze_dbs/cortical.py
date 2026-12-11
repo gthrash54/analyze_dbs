@@ -80,10 +80,13 @@ def _rows(block: dict, outputs, missing=None) -> list:
     return rows
 
 
-def _readable(paths):
-    #(path, block, where) of each file, refusing a run given twice; other profiles and refused runs come back skipped
-    seen, out, skipped = {}, [], []
+def _readable(paths, skipped: list):
+    #yields (path, block, where) of each file, refusing a run given twice; other profiles and refused runs are added
+    #to skipped. One file is read per step, so memory holds the run being read and what the caller still holds of the
+    #one or two before it, never every file's
+    seen = {}
     for path in sorted(map(str, paths)):
+        block = None #this function's hold on the file before goes before the next file is read
         block = read_block(path)
         labels = block["block"]
         where = {"path": path, "study_id": labels.get("study_id", ""), "block": labels.get("block", "")}
@@ -97,8 +100,7 @@ def _readable(paths):
         if key in seen:
             raise ValueError(f"{key} is in {seen[key]} and {path}: give each run once")
         seen[key] = path
-        out.append((path, block, where))
-    return out, skipped
+        yield path, block, where
 
 
 def cortical_measures(paths, outputs=("dbs_bipolar",)) -> dict:
@@ -114,14 +116,13 @@ def cortical_measures(paths, outputs=("dbs_bipolar",)) -> dict:
         skipped, whichever file name sorts first)
     """
     outputs = tuple(dict.fromkeys(outputs)) #each output once, and a generator read once for every run
-    measures = []
-    readable, skipped = _readable(paths)
-    for path, block, where in readable:
+    measures, passed_over, unfinished = [], [], []
+    for path, block, where in _readable(paths, passed_over):
         missing = []
         rows = _rows(block, outputs, missing)
-        skipped += [{**where, "output": output, "reason": why} for output, why in missing]
+        unfinished += [{**where, "output": output, "reason": why} for output, why in missing]
         if block["status"] == "partial" and block["reason"]:
-            skipped.append({**where, "output": "", "reason": f"partial: {block['reason']}"})
+            unfinished.append({**where, "output": "", "reason": f"partial: {block['reason']}"})
         max_peaks = int(block["provenance"]["settings"]["max_peaks"])
         for r in rows:
             if r["_left_out"]:
@@ -140,7 +141,8 @@ def cortical_measures(paths, outputs=("dbs_bipolar",)) -> dict:
     table = pd.DataFrame(measures, columns=None if measures else LABELS + ["units"])
     if not table.empty:
         table = table.sort_values(KEYS, kind="stable").reset_index(drop=True)
-    return {"measures": table, "skipped": pd.DataFrame(skipped, columns=SKIPPED_COLUMNS)}
+    #the files passed over first, then what didn't finish in the runs read (the order of the skipped table)
+    return {"measures": table, "skipped": pd.DataFrame(passed_over + unfinished, columns=SKIPPED_COLUMNS)}
 
 
 def cortical_waveforms(paths, outputs=("dbs_bipolar",), channels=None) -> pd.DataFrame:
@@ -149,11 +151,12 @@ def cortical_waveforms(paths, outputs=("dbs_bipolar",), channels=None) -> pd.Dat
     Input: paths: block files (other profiles and refused runs are passed over); outputs: as cortical_measures;
         channels: None for every channel, or a list of channel names
     Returns: LABELS, time_ms (0 = the probe's artifact peak), value_mV. A channel left out (all NaN) has no rows
+    One block file is read at a time
     Raises ValueError for a run given twice, as cortical_measures
     """
     parts = []
     outputs = tuple(dict.fromkeys(outputs))
-    for _, block, _ in _readable(paths)[0]:
+    for _, block, _ in _readable(paths, []):
         for r in _rows(block, outputs):
             if r["_left_out"] or (channels is not None and r["channel"] not in channels):
                 continue
