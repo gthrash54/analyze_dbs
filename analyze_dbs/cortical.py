@@ -110,7 +110,8 @@ def cortical_measures(paths, outputs=("dbs_bipolar",)) -> dict:
                   coastline; sorted by KEYS. A left-out channel's row has NaN measures and says why,
               "skipped": one row per file not measured (another profile, refused) and per output or branch of a run
                   that didn't finish (output names it), with why}
-    Raises ValueError for a run (study_id, block) given twice
+    Raises ValueError for a run (study_id, block) in two cortical files that aren't refused (a refused copy is listed in
+        skipped, whichever file name sorts first)
     """
     outputs = tuple(dict.fromkeys(outputs)) #each output once, and a generator read once for every run
     measures = []
@@ -148,7 +149,7 @@ def cortical_waveforms(paths, outputs=("dbs_bipolar",), channels=None) -> pd.Dat
     Input: paths: block files (other profiles and refused runs are passed over); outputs: as cortical_measures;
         channels: None for every channel, or a list of channel names
     Returns: LABELS, time_ms (0 = the probe's artifact peak), value_mV. A channel left out (all NaN) has no rows
-    Raises ValueError for a run given twice
+    Raises ValueError for a run given twice, as cortical_measures
     """
     parts = []
     outputs = tuple(dict.fromkeys(outputs))

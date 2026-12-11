@@ -65,7 +65,8 @@ def stage2_index(paths) -> dict:
     Returns: {"index": INDEX_COLUMNS (channels and left_out as ";"-joined text; left_out names the channels a branch
               left out and why), "skipped": files not read (another profile, refused) and partial ones (kept in the
               index, listed with their reason)}
-    Raises ValueError for a recording given twice
+    Raises ValueError for a recording in two stage 2 files that aren't refused (a refused copy is listed in skipped,
+        whichever file name sorts first)
     """
     rows = []
     readable, skipped = _readable(paths)
@@ -92,7 +93,7 @@ def stage2_waveforms(paths, output="dbs_bipolar", branch="deartifacted", conditi
     Returns: study_id, block, stim_lead, stim, output, branch, condition, nave, channel, time_ms, value_mV. A channel
         left out (all NaN) has no rows
     The full set (every run, condition and channel) is hundreds of millions of samples: pick what is needed
-    Raises ValueError for a recording given twice
+    Raises ValueError for a recording given twice, as stage2_index
     """
     parts = []
     for _, block in _readable(paths)[0]:
