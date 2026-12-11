@@ -314,3 +314,25 @@ def test_an_empty_merge_still_has_its_end_columns(tmp_path):
     merged = merge_blocks(_write(tmp_path, only))
     assert merged["measures"].empty
     assert list(merged["end_ms"].columns) == ["study_id", "stage", "branch", "condition", "end_ms"]
+
+
+def test_a_zero_ruler_says_so(tmp_path, monkeypatch):
+    #every baseline sample equal gives a ruler of 0, not NaN: the z rows say there's no ruler (they said "NaN or
+    #infinite values" after dividing by it, Carbon r7#7)
+    real = erna.zscore_baselines
+    monkeypatch.setattr(erna, "zscore_baselines", lambda *a, **k: (real(*a, **k)[0], real(*a, **k)[1] * 0))
+    m = merge_blocks(_write(tmp_path, _result("increment1_depth1", 1)))["measures"]
+    z = m[m["units"] == "z"]
+    assert len(z) and (z["reason"] == "z units: no single-pulse ruler at this depth").all()
+
+
+def test_no_baseline_sample_at_all_is_not_a_crash(tmp_path, monkeypatch):
+    #zscore_baselines finds nothing in either window (an axis starting after the pre window, NaN after it): no baseline
+    #rows, and the z rows say why (it crashed on the empty table, Carbon r7#7)
+    real = erna.zscore_baselines
+    monkeypatch.setattr(erna, "zscore_baselines",
+                        lambda table, **k: real(table[table["time_ms"] > -1].assign(value=np.nan), **k))
+    out = merge_blocks(_write(tmp_path, _result("increment1_depth1", 1)))
+    z = out["measures"][out["measures"]["units"] == "z"]
+    assert out["baselines"].empty and len(z)
+    assert (z["reason"] == "z units: no single-pulse baseline for this channel").all()

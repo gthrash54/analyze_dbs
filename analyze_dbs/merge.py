@@ -306,6 +306,8 @@ def merge_blocks(paths, output: str = "dbs_bipolar", echo=None, exclusions=HAND_
                                                post_ms=stage_settings["zscore_post_ms"],
                                                baseline_condition=stage_settings["zscore_baseline_condition"])
             zeros[key] = (means, sds)
+            if means.empty: #no single-pulse sample in either window: no baseline row (the z rows say why)
+                continue
             table = means.rename("zero").reset_index().join(sds.rename("ruler"), on=["study_id", "depth"])
             table[["block", "stim_contact"]] = table["stim_contact"].str.rsplit("/", n=1, expand=True)
             subject_baselines.append(table.assign(stage=key[0], branch=key[1]))
@@ -338,7 +340,8 @@ def merge_blocks(paths, output: str = "dbs_bipolar", echo=None, exclusions=HAND_
                     part["_signal"] = [g["value_z"].to_numpy() for _, g in by_row]
                     #a channel or depth with no baseline: its z rows say so instead of a generic "NaN" reason
                     no_zero = by_row["zero"].first().isna().to_numpy()
-                    no_ruler = by_row["ruler"].first().isna().to_numpy()
+                    ruler = by_row["ruler"].first() #0 when every baseline sample is equal: no ruler either
+                    no_ruler = (ruler.isna() | (ruler <= 0)).to_numpy()
                     part["_why"] = np.where(no_zero, "z units: no single-pulse baseline for this channel",
                                             np.where(no_ruler, "z units: no single-pulse ruler at this depth", ""))
                 else:
