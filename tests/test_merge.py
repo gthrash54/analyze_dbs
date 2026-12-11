@@ -200,4 +200,88 @@ def test_block_summary_reads_no_waveforms(paths):
     s = block_summary(paths[0])
     assert s["status"] == "done" and s["block"]["increment"] == 1
     assert s["branches"] == {("stim2", "deartifacted"): "ok", ("stim2", "not_deartifacted"): "ok"}
-    assert s["end_ms"][("deartifacted", "pp1.8")] == pytest.approx((2300 - 1 - T0) / FS * 1000)
+    assert "end_ms" not in s #the coastline end comes from the ERNA rows themselves (merge_blocks)
+
+
+#--- F2 accuracy review (2026-12-10) ---
+
+def test_coastline_end_counts_only_erna_samples(tmp_path):
+    #a lead trimmed shorter than the other ends in a NaN tail, and a left-out row is NaN throughout: neither is a
+    #sample in her tables, so the end is ERNA_A's last real sample (the non-ERNA row runs to the end and doesn't count)
+    r = _result("increment1_depth1", 1)
+    pair = r["segments"]["stim2"]["cleaned"]["dbs_bipolar"]["deartifacted"]["pp1.8"]
+    pair.data[0, -30:] = np.nan
+    pair.data[1] = np.nan
+    merged = merge_blocks(_write(tmp_path, r))
+    e = merged["end_ms"].set_index(["branch", "condition"])["end_ms"]
+    assert e[("deartifacted", "pp1.8")] == pytest.approx((2300 - 30 - 1 - T0) / FS * 1000)
+    m = merged["measures"]
+    a = m[(m["branch"] == "deartifacted") & (m["condition"] == "pp1.8") & (m["channel"] == ERNA_A)]
+    assert np.isfinite(a["coastline"]).all() and (a["reason"] == "").all() #measured over its own samples
+    #by hand: ERNA_A cut at its last sample, with that end
+    t = (np.arange(2300 - 30) - T0) / FS * 1000
+    expected = erna.coastline_index(pair.data[0, :2270], t, end_ms=t[-1])
+    assert a[a["units"] == "V"]["coastline"].iloc[0] == pytest.approx(expected)
+
+
+def test_her_hand_exclusions_go_after_the_zscore(tmp_path):
+    #uh3004 depth4's stimulating STN rows are dropped (FASTER.m:339-342), listed, and out of the baselines. Hers
+    #z-scores first, so depth1's baselines and z measures are the same with and without the drop; her coastline end
+    #comes after the drop, so depth4's longer single no longer sets it
+    gone = _result("increment1_depth4", 1, single_n=2800, seed=5)
+    kept = _result("increment1_depth1", 1)
+    for r in (gone, kept):
+        r["block"]["study_id"] = "uh3004"
+    paths = _write(tmp_path, gone, kept)
+    merged, everything = merge_blocks(paths), merge_blocks(paths, exclusions=())
+    assert set(merged["measures"]["block"]) == {"increment1_depth1"}
+    assert set(everything["measures"]["block"]) == {"increment1_depth1", "increment1_depth4"}
+    hand = merged["skipped"][merged["skipped"]["reason"].str.startswith("her hand exclusion")]
+    assert set(zip(hand["block"], hand["branch"])) == {("increment1_depth4", "deartifacted"),
+                                                       ("increment1_depth4", "not_deartifacted")}
+    assert set(merged["baselines"]["block"]) == {"increment1_depth1"}
+    depth1 = everything["measures"][everything["measures"]["block"] == "increment1_depth1"].reset_index(drop=True)
+    pd.testing.assert_frame_equal(merged["measures"].drop(columns="coastline").reset_index(drop=True),
+                                  depth1.drop(columns="coastline"))
+    ends = {name: m["end_ms"].set_index(["branch", "condition"])["end_ms"] for name, m in (("merged", merged),
+                                                                                         ("all", everything))}
+    assert ends["merged"][("deartifacted", "single")] == pytest.approx((2500 - 1 - T0) / FS * 1000)
+    assert ends["all"][("deartifacted", "single")] == pytest.approx((2800 - 1 - T0) / FS * 1000)
+    #its single pulses ran longer, so they set the post window's end for depth1 too, as in hers
+    assert merged["baselines"].equals(everything["baselines"][everything["baselines"]["block"] == "increment1_depth1"]
+                                      .reset_index(drop=True))
+
+
+def test_a_refused_file_does_not_block_its_done_file(tmp_path):
+    refused = _result("increment1_depth1", 1, status="refused")
+    done = _result("increment1_depth1", 1)
+    first = block_file.write_block(refused, tmp_path / "a_refused.h5")
+    second = block_file.write_block(done, tmp_path / "b_done.h5")
+    for order in ([first, second], [second, first]):
+        merged = merge_blocks(order)
+        assert set(merged["measures"]["block"]) == {"increment1_depth1"}
+
+
+def test_each_retake_keeps_its_own_zero(tmp_path):
+    #a retake at the same depth, identical but 40 uV higher: each block's channel has its own zero (40 uV apart), and
+    #the ruler is the one-recording ruler (the level difference isn't noise)
+    first = _result("increment1_depth1", 1)
+    retake = _result("increment1_depth1_v2", 1)
+    for condition in ("single", "pp1.8"):
+        retake["segments"]["stim2"]["cleaned"]["dbs_bipolar"]["deartifacted"][condition].data += 40e-6
+    both = merge_blocks(_write(tmp_path, first, retake))
+    (tmp_path / "alone").mkdir()
+    alone = merge_blocks(_write(tmp_path / "alone", first))
+    b = both["baselines"]
+    b = b[b["branch"] == "deartifacted"].set_index(["block", "channel"])
+    for channel in (ERNA_A, ERNA_B):
+        assert b.loc[("increment1_depth1_v2", channel), "zero"] - b.loc[("increment1_depth1", channel), "zero"] == \
+            pytest.approx(40e-6)
+    a = alone["baselines"]
+    assert b["ruler"].unique() == pytest.approx(a[a["branch"] == "deartifacted"]["ruler"].unique())
+    #z measures: the retake's equal the first's
+    m = both["measures"]
+    z = m[(m["units"] == "z") & (m["branch"] == "deartifacted")]
+    cols = ["rms", "coastline", "amplitudes_1"]
+    np.testing.assert_allclose(z[z["block"] == "increment1_depth1_v2"][cols].to_numpy(),
+                               z[z["block"] == "increment1_depth1"][cols].to_numpy(), rtol=1e-9)

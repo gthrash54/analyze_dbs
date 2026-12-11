@@ -456,7 +456,7 @@ def zscore_baselines(table, pre=(-2,-1), post_ms=5, baseline_condition="single")
         z = (value - channel mean) / pooled SD          (apply_zscore does this step)
     The baseline comes from stretches with no response: the pre window (pre[0] < t < pre[1] ms, both ends left out,
     as hers) and the post window (end - post_ms < t <= end, as hers), where end is the subject's latest single-pulse
-    time in the table.
+    time in the table that has a value (a missing value is not a sample: her tables hold none).
     - Channel mean: one per (study_id, depth, stim_contact, channel), the average of its pre window mean and its post
       window mean. With no post samples it is the pre mean alone (her mean skips a missing post mean). With no pre
       samples it is NaN, as in her code (her left join drops a group with no pre rows). A pre window of only missing
@@ -517,8 +517,9 @@ def zscore_baselines(table, pre=(-2,-1), post_ms=5, baseline_condition="single")
     #per channel pre-window noise
     pre_window = table[(table["time_ms"] > pre[0]) & (table["time_ms"] < pre[1])]
     pre_summary = pre_window.groupby(["study_id", "depth", "stim_contact", "channel"])['value'].agg(["mean", 'var', 'count'])
-    #per channel post window noise
-    end = table.groupby(["study_id"])["time_ms"].transform("max")
+    #per channel post window noise. The end is the latest time with a value: a row left out (NaN throughout) or the NaN
+    #tail of a lead trimmed shorter than the other holds no sample in her tables, so it can't move the window
+    end = table["time_ms"].where(table["value"].notna()).groupby(table["study_id"]).transform("max")
     post_window = table[(table["time_ms"] > end-post_ms) & (table["time_ms"] <= end)]
     post_summary = post_window.groupby(["study_id","depth","stim_contact","channel"])['value'].agg(["mean",'var','count'])
     #one mean per channel and one SD per depth

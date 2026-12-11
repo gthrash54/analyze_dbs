@@ -1469,3 +1469,20 @@ def test_select_erna_signals_works_with_categorical_columns():
     out = select_erna_signals(table, TARGETS)
     assert out["target"].tolist() == ["stn", "gpi"]
     assert out["stimulating"].tolist() == [True, False]
+
+
+def test_zscore_end_ignores_samples_without_a_value():
+    #a row with no values (left out) running later than every real sample, and a NaN tail, don't move the post window
+    t = np.arange(-2, 30, 0.02)
+    rng = np.random.default_rng(3)
+    def rows(channel, times, values):
+        return pd.DataFrame({"study_id": "s", "depth": "d", "stim_contact": "stim2", "channel": channel,
+                             "condition": "single", "time_ms": times, "value": values})
+    real = rows("a", t, rng.standard_normal(len(t)))
+    late = np.arange(-2, 40, 0.02)
+    empty = rows("b", late, np.full(len(late), np.nan))
+    tail = rows("c", late, np.where(late < 30, rng.standard_normal(len(late)), np.nan))
+    m1, s1 = zscore_baselines(pd.concat([real, tail.assign(value=tail["value"].where(tail["time_ms"] < 30))]))
+    m2, s2 = zscore_baselines(pd.concat([real, empty, tail]))
+    assert m2.drop(("s", "d", "stim2", "b"), errors="ignore").equals(m1)
+    assert s2.equals(s1)
