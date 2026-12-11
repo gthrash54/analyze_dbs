@@ -38,7 +38,7 @@ def _fake_result():
                                    "saturated": {"single": (2, ["lead1_c3"])},
                                    "cleaned": {"dbs_bipolar": cleaned}}},
             "run": {"profile": "stage1", "crop_ms": 45.0, "input_file": "block.h5", "input_clean_version": 7,
-                    "settings": '{"t0_ms": -2.0}'}}
+                    "settings": '{"t0_ms": -2.0}', "warnings": "W104; W201 x3"}}
 
 
 def test_both_readers_agree_on_a_file_preprocess_dbs_wrote(tmp_path):
@@ -56,6 +56,7 @@ def test_both_readers_agree_on_a_file_preprocess_dbs_wrote(tmp_path):
     assert single["left_out"] == ["", "flat"] and single["detrend"] == ["linear", ""]
     assert single["times"][98] == pytest.approx(0.0) and ours["provenance"]["crop_ms"] == 45.0
     assert ours["provenance"]["settings"] == {"t0_ms": -2.0} and ours["block"]["lead_model"] == "boston_cartesia_8"
+    assert ours["provenance"]["warnings"] == "W104; W201 x3" #the run's coded warnings, kept in the file
 
 
 def test_reader_refuses_another_version(tmp_path):
