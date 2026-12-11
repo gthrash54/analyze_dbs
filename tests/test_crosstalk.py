@@ -1,4 +1,5 @@
 """The crosstalk measure table (analyze_dbs.crosstalk) on a made-up crosstalk block run through preprocess_dbs"""
+import shutil
 import warnings
 
 import pandas as pd
@@ -198,3 +199,19 @@ def test_no_block_and_a_block_twice(tables, tmp_path):
     done = [p for p in path if crosstalk.read_block(p)["status"] != "refused"][0]
     with pytest.raises(ValueError, match="give each block once"):
         crosstalk.crosstalk_measures([done, done])
+    with pytest.raises(ValueError, match="give each block once"):
+        crosstalk.crosstalk_waveforms([done, done])
+
+
+def test_a_refused_copy_gives_the_same_tables_whichever_name_sorts_first(tables, tmp_path):
+    #the fixture's refused copy (refused.h5) sorts after its finished block (crosstalk.h5); here one sorts before
+    _, folder = tables
+    done, after = folder / "out" / "crosstalk.h5", folder / "out" / "refused.h5"
+    before = tmp_path / "a_refused.h5"
+    shutil.copy(after, before)
+    first = crosstalk.crosstalk_measures([done, before], baseline="own_voice")
+    second = crosstalk.crosstalk_measures([done, after], baseline="own_voice")
+    pd.testing.assert_frame_equal(first["measures"], second["measures"])
+    pd.testing.assert_frame_equal(first["baselines"], second["baselines"])
+    assert len(first["skipped"]) == 1 and first["skipped"]["reason"].iloc[0].startswith("refused E119")
+    assert len(crosstalk.crosstalk_waveforms([done, before])) == len(crosstalk.crosstalk_waveforms([done]))

@@ -12,6 +12,9 @@ Accuracy review (F2, 2026-12-10):
   check ignores refused files; an empty end table keeps its columns
 - `erna.zscore_baselines`: the post window's end is the latest time with a value
 - `release`: RELEASE_FORMAT 2; provenance records the exclusions
+- `crosstalk`: the duplicate-block check ignores refused files and other profiles, as cortical and stage 2 (merge skips
+  refused files the same way)
+  (a refused copy whose name sorted first stopped the table); `crosstalk_waveforms` refuses a block given twice
 
 ## 0.3.0 (crosstalk, cortical and stage 2 tables)
 

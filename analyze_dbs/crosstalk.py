@@ -138,6 +138,30 @@ def _baselines(rows: list, baseline: str, pre, post_ms) -> tuple:
     return zeros, rulers, missing
 
 
+def _readable(paths):
+    #(path, block, where) of each crosstalk file, refusing a block given twice; other profiles and refused blocks come
+    #back skipped. Only files that will be read enter the check, as cortical and stage2 (merge.merge_blocks skips
+    #refused files the same way): a refused copy reads nothing, so it can't double a block, and the answer doesn't
+    #depend on which file name sorts first
+    seen, out, skipped = {}, [], []
+    for path in sorted(map(str, paths)):
+        block = read_block(path)
+        labels = block["block"]
+        where = {"path": path, "study_id": labels.get("study_id", ""), "block": labels.get("block", "")}
+        if block["status"] == "refused":
+            skipped.append({**where, "reason": f"refused {block['code']}: {block['reason']}"})
+            continue
+        if block["provenance"]["profile"] != "crosstalk":
+            skipped.append({**where, "reason": f"profile {block['provenance']['profile']!r}, not crosstalk"})
+            continue
+        key = (where["study_id"], where["block"])
+        if key in seen:
+            raise ValueError(f"{key} is in {seen[key]} and {path}: give each block once")
+        seen[key] = path
+        out.append((path, block, where))
+    return out, skipped
+
+
 def crosstalk_measures(paths, output: str = "dbs_bipolar", baseline=None, pre=ZSCORE_PRE_MS,
                        post_ms=ZSCORE_POST_MS) -> dict:
     """
@@ -152,27 +176,14 @@ def crosstalk_measures(paths, output: str = "dbs_bipolar", baseline=None, pre=ZS
               "skipped": one row per file not measured (another profile, refused, or no finished waveform), with why}
     Only her ERNA pairs (erna.ERNA_PAIRS) that survive are measured: with contacts 2-4 of both leads left out, 6_5,
     7_6, 5_7 and 8_567 on each lead. A z row whose pair or lead has no baseline has NaN measures and says why
-    Raises ValueError for an unknown baseline, or a block (study_id, block) given twice
+    Raises ValueError for an unknown baseline, or a block (study_id, block) in two crosstalk files that aren't
+        refused (a refused copy is listed in skipped, whichever file name sorts first)
     """
     if baseline is not None and baseline not in BASELINES:
         raise ValueError(f"baseline must be None or one of {sorted(BASELINES)}, not {baseline!r}")
-    measures, baselines, skipped = [], [], []
-    seen = {}
-    for path in sorted(map(str, paths)):
-        block = read_block(path)
-        labels = block["block"]
-        where = {"path": path, "study_id": labels.get("study_id", ""), "block": labels.get("block", "")}
-        #one block once: a block given twice would double its rows (merge.merge_blocks refuses the same)
-        key = (where["study_id"], where["block"])
-        if block["status"] != "refused" and key in seen:
-            raise ValueError(f"{key} is in {seen[key]} and {path}: give each block once")
-        seen.setdefault(key, path)
-        if block["status"] == "refused":
-            skipped.append({**where, "reason": f"refused {block['code']}: {block['reason']}"})
-            continue
-        if block["provenance"]["profile"] != "crosstalk":
-            skipped.append({**where, "reason": f"profile {block['provenance']['profile']!r}, not crosstalk"})
-            continue
+    measures, baselines = [], []
+    readable, skipped = _readable(paths) #one block once: a block given twice would double its rows
+    for path, block, where in readable:
         rows = _rows(block, output)
         if not rows:
             skipped.append({**where, "reason": f"no finished not-de-artifacted {output} waveform of an ERNA pair"})
@@ -197,6 +208,7 @@ def crosstalk_measures(paths, output: str = "dbs_bipolar", baseline=None, pre=ZS
     table = pd.DataFrame(measures, columns=None if measures else LABELS + ["units"])
     if not table.empty:
         table = table.sort_values(KEYS + ["units"], na_position="first", kind="stable").reset_index(drop=True)
+    skipped = sorted(skipped, key=lambda row: row["path"]) #one row per file, in file order as before
     return {"measures": table, "baselines": pd.DataFrame(baselines, columns=BASELINE_COLUMNS),
             "skipped": pd.DataFrame(skipped, columns=SKIPPED_COLUMNS)}
 
@@ -208,12 +220,10 @@ def crosstalk_waveforms(paths, output: str = "dbs_bipolar", conditions=None, cha
         conditions: condition names to keep (e.g. ["single_1", "pp17_3"]; a burst's name keeps all its pulses), None
         for all; channels: None for her ERNA pairs, "all" for every channel of the output, or a list of channel names
     Returns: LABELS, time_ms (0 as in the module docstring), value_mV. A channel left out (all NaN) has no rows
+    Raises ValueError for a block given twice, as crosstalk_measures
     """
     parts = []
-    for path in sorted(map(str, paths)):
-        block = read_block(path)
-        if block["provenance"]["profile"] != "crosstalk" or block["status"] == "refused":
-            continue
+    for _, block, _ in _readable(paths)[0]:
         for r in _rows(block, output, every_channel=channels is not None):
             if conditions is not None and r["condition"] not in conditions:
                 continue

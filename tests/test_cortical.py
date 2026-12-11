@@ -1,4 +1,5 @@
 """The cortical-stimulation tables (analyze_dbs.cortical) on a made-up MOTIF run put through preprocess_dbs"""
+import shutil
 import warnings
 
 import numpy as np
@@ -87,6 +88,17 @@ def test_no_run_and_a_run_twice(tables, tmp_path):
     assert t["measures"].empty and (tmp_path / "none" / "cortical_erna_mV.csv").exists()
     with pytest.raises(ValueError, match="give each run once"):
         cortical.cortical_measures([path, path])
+
+
+def test_a_refused_copy_gives_the_same_tables_whichever_name_sorts_first(tables, tmp_path):
+    #the fixture's refused copy (refused.h5) sorts before its finished run (run.h5); here one sorts after
+    _, _, _, _, path = tables
+    before = path.parent / "refused.h5"
+    after = tmp_path / "z_refused.h5"
+    shutil.copy(before, after)
+    first, second = cortical.cortical_measures([path, before]), cortical.cortical_measures([path, after])
+    pd.testing.assert_frame_equal(first["measures"], second["measures"])
+    assert len(second["skipped"]) == 1 and second["skipped"]["reason"].iloc[0].startswith("refused E117")
 
 
 def _fake_block(left_out=""):
