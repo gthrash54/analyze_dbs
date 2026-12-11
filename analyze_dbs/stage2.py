@@ -8,8 +8,9 @@ No measures and no z-scores: her stage 2 peak script crashes, and the measure wi
 be chosen (PROFILES["stage2"]: measure_window_ms, zscore_* REQUIRED). Once chosen, erna.erna_measures can run on the
 waveforms here as on stage 1's.
 
-Time 0 is the pulse (her TTL, 1 ms after the epoch start); in the de-artifacted branch, the template's TTL after her
-+-1 sample shift. Rest has no pulse: its time runs from its first kept sample.
+Time 0 is the epoch's own pulse (her TTL, 1 ms after the epoch start), in both branches: her export axis is fixed
+there. In the de-artifacted branch the template was moved by her +-1 sample shift before it was subtracted, so the
+template's own TTL can sit one sample either side of 0. Rest has no pulse: its time runs from its first kept sample.
 
 Units: the block files hold volts; the tables are in mV.
 """
