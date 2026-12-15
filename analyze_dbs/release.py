@@ -43,7 +43,8 @@ DICTIONARY = [
     ("study_id", "", "study ID"), ("stage", "", "stage1 (intraoperative TDT) or stage2 (externalized leads)"),
     ("increment", "", "the increment run: 1 = first lead stimulated, 2 = second"), ("depth", "", "depth label"),
     ("block", "", "block name (a retake keeps its _v2 / _2 mark)"),
-    ("stim_contact", "", "the stimulated contact's segment: stim2, stim3 or stim4"),
+    ("stim_contact", "", "the stimulated contact's segment: stim2, stim3 or stim4 (a retake of other contacts: the "
+                         "ones the block table lists, e.g. stim1)"),
     ("lead", "", "the recording lead"), ("branch", "", "deartifacted or not_deartifacted waveform"),
     ("condition", "", "pulse condition (this pipeline's names)"),
     ("channel", "", "bipolar pair, first contact minus second"), ("target", "", "the recording lead's target"),
