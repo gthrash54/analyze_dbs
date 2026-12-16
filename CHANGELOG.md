@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+Retakes (G6, 2026-12-15; Garrett: keep both, mark the retake):
+- Every stage 1 and stage 2 measure row has a retake column (`merge.retake_of`, any case: "v2", "v3", or "2" for
+  increment2_depth1_2; blank for a first take; a stage 2 name like dbs1_2 isn't a retake)
+- Each take of a depth has its own z baseline: its own ruler (the group key is the block name and the recording lead,
+  increment1_depth1_v2_lead1, so two takes are never pooled however they are spelled) as well as its own zeros. Both
+  takes shared one ruler before, as in her code
+- Release format 3 (a retake column; each take its own ruler)
+
 Stage 2 measures (G5, 2026-12-15; Garrett: "same as stage 1", z from the last 5 ms):
 - `stage2.stage2_measures` and `write_tables`: her 7 ERNA pairs as stage 2 names them (`erna.STAGE2_ERNA_PAIRS`) on
   each lead recorded (the lead not stimulated kept, stimulating False, as stage 1), de-artifacted branch, measured as stage 1 (`erna.erna_measures`: 3-20 ms, 600 Hz low-pass, up

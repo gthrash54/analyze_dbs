@@ -455,3 +455,41 @@ def test_a_z_waveform_comes_from_the_baselines_table(paths):
         assert mine == pytest.approx(z_rows.loc[key], rel=1e-9)
         checked += 1
     assert checked == len(z_rows) == 12
+
+
+def test_retake_of_reads_the_take_mark():
+    from analyze_dbs.merge import retake_of
+    assert [retake_of(b) for b in ("increment1_depth1", "increment1_depth1_v2", "increment2_depth1_2",
+                                   "increment1depth1", "STN_dbs1_v4", "dbs1_2", "contact3", "stage2_lead2_v2",
+                                   "Increment1depth2_2", "increment1_depth2_V2")] == \
+        ["", "v2", "2", "", "v4", "", "", "v2", "2", "v2"]
+
+
+def test_each_take_has_its_own_ruler(tmp_path):
+    #a noisier retake of a depth: the retake column marks it, and each take's baseline and z measures are the ones it
+    #has merged alone. Also with a name spelled the other way (no underscore before depth, capital V)
+    for name in ("increment1_depth1_v2", "increment1depth1_V2"):
+        first = _result("increment1_depth1", 1)
+        retake = _result(name, 1)
+        rng = np.random.default_rng(5)
+        for condition in ("single", "pp1.8"):
+            ev = retake["segments"]["stim2"]["cleaned"]["dbs_bipolar"]["deartifacted"][condition]
+            ev.data += 30e-6 * rng.standard_normal(ev.data.shape)
+        folder = tmp_path / name
+        for sub in ("both", "first", "retake"):
+            (folder / sub).mkdir(parents=True)
+        both = merge_blocks(_write(folder / "both", first, retake))
+        alone = {"increment1_depth1": merge_blocks(_write(folder / "first", first)),
+                 name: merge_blocks(_write(folder / "retake", retake))}
+        b = both["baselines"]
+        cols = ["rms", "coastline", "amplitudes_1", "latencies_1"]
+        for block, own in alone.items():
+            mine = b[b["block"] == block].drop(columns="depth").reset_index(drop=True)
+            pd.testing.assert_frame_equal(mine, own["baselines"].drop(columns="depth").reset_index(drop=True))
+            z = both["measures"][(both["measures"]["units"] == "z") & (both["measures"]["block"] == block)]
+            z_own = own["measures"][own["measures"]["units"] == "z"]
+            np.testing.assert_allclose(z[cols].to_numpy(), z_own[cols].to_numpy(), rtol=1e-9)
+        assert b[b["block"] == name]["ruler"].iloc[0] > 2 * b[b["block"] == "increment1_depth1"]["ruler"].iloc[0]
+        assert set(b[b["block"] == name]["depth"]) == {f"{name}_lead1"}
+        m = both["measures"]
+        assert set(zip(m["block"], m["retake"])) == {("increment1_depth1", ""), (name, "v2")}

@@ -33,8 +33,9 @@ from analyze_dbs.merge import KEYS
 VOLT_COLUMNS = ("rms", "coastline", "zero", "ruler")
 VOLT_PREFIXES = ("amplitudes_",)
 FLOAT_FORMAT = "%.10g" #10 significant digits: far below any measure's precision, and the same text every time
-RELEASE_FORMAT = 2 #the release's own layout version: bump when a table or column changes meaning (2: baselines have a
-#block column, one zero per block's channel; the coastline end counts only ERNA samples; her hand exclusions)
+RELEASE_FORMAT = 3 #the release's own layout version: bump when a table or column changes meaning (2: baselines have a
+#block column, one zero per block's channel; the coastline end counts only ERNA samples; her hand exclusions. 3: a
+#retake column, and each take has its own ruler)
 PATH_COLUMNS = ("path", "output", "input")
 _FOLDER = re.compile(r"(?:[A-Za-z]:)?(?:/[^/\s'\",;:()]+)+/") #a folder path ending in "/", inside free text
 
@@ -42,6 +43,8 @@ _FOLDER = re.compile(r"(?:[A-Za-z]:)?(?:/[^/\s'\",;:()]+)+/") #a folder path end
 DICTIONARY = [
     ("study_id", "", "study ID"), ("stage", "", "stage1 (intraoperative TDT) or stage2 (externalized leads)"),
     ("increment", "", "the increment run: 1 = first lead stimulated, 2 = second"), ("depth", "", "depth label"),
+    ("retake", "", "the take's mark at the end of the block name (v2, v3, or 2 for increment2_depth1_2); blank for a "
+                   "first take. Each take has its own z baseline"),
     ("block", "", "block name (a retake keeps its _v2 / _2 mark)"),
     ("stim_contact", "", "the stimulated contact's segment: stim2, stim3 or stim4 (a retake of other contacts: the "
                          "ones the block table lists, e.g. stim1)"),
