@@ -63,6 +63,8 @@ def test_a_release_names_no_folder_and_documents_its_columns(merged_and_paths, t
     units = columns.set_index(["table", "column"])["units"]
     assert units[("erna_mV", "amplitudes_1")] == "mV" and units[("erna_z", "amplitudes_1")] == "z"
     assert units[("erna_mV", "latencies_3")] == "ms" and units[("baselines_mV", "ruler")] == "mV"
+    meaning = columns.set_index(["table", "column"])["meaning"]
+    assert meaning[("erna_mV", "retake")].startswith("the take's mark") and meaning[("erna_z", "retake")]
     info = provenance(paths)
     assert info["release_format"] == 3 and info["merge"]["output"] == "dbs_bipolar"
     assert all(len(b["sha256"]) == 64 and b["settings"]["max_peaks"] == 8 for b in info["blocks"])

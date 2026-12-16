@@ -3,10 +3,11 @@
 ## Unreleased
 
 Retakes (G6, 2026-12-15; Garrett: keep both, mark the retake):
-- Every stage 1 and stage 2 measure row has a retake column (`merge.retake_of`: "v2", "v3", or "2" for
+- Every stage 1 and stage 2 measure row has a retake column (`merge.retake_of`, any case: "v2", "v3", or "2" for
   increment2_depth1_2; blank for a first take; a stage 2 name like dbs1_2 isn't a retake)
-- Each take of a depth has its own z baseline: its own ruler (the group key carries the take's mark,
-  increment1_depth1_v2_lead1) as well as its own zeros. Both takes shared one ruler before, as in her code
+- Each take of a depth has its own z baseline: its own ruler (the group key is the block name and the recording lead,
+  increment1_depth1_v2_lead1, so two takes are never pooled however they are spelled) as well as its own zeros. Both
+  takes shared one ruler before, as in her code
 - Release format 3 (a retake column; each take its own ruler)
 
 Stage 2 measures (G5, 2026-12-15; Garrett: "same as stage 1", z from the last 5 ms):
