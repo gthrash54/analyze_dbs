@@ -33,15 +33,15 @@ import pandas as pd
 
 from analyze_dbs import erna
 from analyze_dbs.blocks import read_block
-from analyze_dbs.merge import COASTLINE_NOISE_MS, MERGE_SETTINGS, _without_nan_tail
+from analyze_dbs.merge import COASTLINE_NOISE_MS, MERGE_SETTINGS, _without_nan_tail, retake_of
 from analyze_dbs.release import FLOAT_FORMAT, _volt_columns
 
 PROFILE = "stage2"
 INDEX_COLUMNS = ["study_id", "block", "stim_lead", "stim", "output", "branch", "branch_status", "condition", "nave",
                  "n_samples", "fs", "channels", "left_out"]
 SKIPPED_COLUMNS = ["path", "study_id", "block", "reason"]
-MEASURE_KEYS = ["study_id", "block", "stim", "stim_lead", "lead", "target", "stimulating", "branch", "condition",
-                "channel"]
+MEASURE_KEYS = ["study_id", "block", "retake", "stim", "stim_lead", "lead", "target", "stimulating", "branch",
+                "condition", "channel"]
 MEASURE_SKIPPED_COLUMNS = ["path", "study_id", "block", "stim", "branch", "reason"]
 BASELINE_COLUMNS = ["study_id", "block", "stim", "lead", "channel", "zero", "ruler"]
 
@@ -178,7 +178,8 @@ def _erna_rows(block, settings, skipped=None, path="") -> pd.DataFrame:
                 times = np.asarray(c["times"], dtype=float) * 1000
                 for channel, signal in zip(c["channels"], c["data"]):
                     signal, times_ms = _without_nan_tail(np.asarray(signal, dtype=float), times[:len(signal)])
-                    rows.append({**{k: where[k] for k in ("study_id", "block")}, "stim": stim,
+                    rows.append({**{k: where[k] for k in ("study_id", "block")},
+                                 "retake": retake_of(where["block"]), "stim": stim,
                                  "stim_lead": labels.get("stim_lead", ""), "branch": branch, "condition": condition,
                                  "channel": channel, "nave": c["nave"], "fs": c["fs"], "_signal": signal,
                                  "_times_ms": times_ms})

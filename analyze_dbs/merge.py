@@ -21,12 +21,12 @@ Baseline group (PROVISIONAL, X2 in PIPELINE.md): her z-score tables are one per 
 one per recording lead within one increment, each holding every depth. So the baseline is computed separately for
 each (stage, branch, increment, recording lead): its ruler is per depth inside that (Q4's "(subject, depth)" read
 within one of her tables) and its post window ends at that table's latest single-pulse time across depths, as hers.
-The "depth" key of the baselines table is increment<k>_<depth>_<lead>. Retakes at one depth (increment1_depth1 and
-increment1_depth1_v2) share their group's ruler, as both land under one depth label in her code; which retake counts
-is a question for Garrett (PIPELINE.md), and each row keeps its block name so either can be filtered out. Each
-retake's channel keeps its own zero (the baselines table has a block column): option B gives every channel its own
-zero, and the same pair in another recording is another channel. Pooled under one key, the two recordings' level
-difference would count as noise in the ruler and shift both zeros.
+The "depth" key of the baselines table is increment<k>_<depth>_<lead>, with the take's mark for a retake
+(increment1_depth1_v2_lead1). Retakes (Garrett, 2026-12-15: keep both, mark the retake): every row has a retake column
+(retake_of: "v2", "v3", or "2" for increment2_depth1_2; blank for a first take), and each take has its own z baseline:
+its own ruler and, per channel, its own zero. Her code puts both takes under one depth label, so they shared one
+ruler. Pooled under one key, the two recordings' level difference would count as noise in the ruler and shift both
+zeros. Her hand exclusions match the depth label, so they drop every take at that depth, as hers.
 
 Coastline end time: per (study_id, stage, branch, condition), the latest time with a sample, across that subject's
 ERNA waveforms of that condition (finished branches the profile measures, her hand exclusions dropped) in every block
@@ -48,6 +48,7 @@ tables convert volts to mV (C6).
 increment_waveforms(paths) gives the same ERNA waveforms as one long table in mV, one row per sample, for plots.
 """
 import json
+import re
 
 import h5py
 import numpy as np
@@ -61,7 +62,8 @@ MERGE_SETTINGS = ("measure_branches", "max_peaks", "measure_window_ms", "zscore_
                   "zscore_baseline_condition")
 #coastline noise window: the last 7 ms of the epoch (her stage 1 choice; erna.coastline_index's default)
 COASTLINE_NOISE_MS = 7.0
-KEYS = ["study_id", "stage", "increment", "depth", "block", "stim_contact", "lead", "branch", "condition", "channel"]
+KEYS = ["study_id", "stage", "increment", "depth", "retake", "block", "stim_contact", "lead", "branch", "condition",
+        "channel"]
 WAVEFORM_COLUMNS = KEYS + ["target", "stimulating", "nave", "time_ms", "value_mV"]
 PROFILE = "stage1" #the profile of the increment block files (crosstalk blocks are stage 1 too, with their own profile)
 SKIPPED_COLUMNS = ["path", "study_id", "block", "stim_contact", "branch", "reason"]
@@ -69,6 +71,23 @@ SKIPPED_COLUMNS = ["path", "study_id", "block", "stim_contact", "branch", "reaso
 #stimulating). Her depth is the depth label alone, so every increment at that depth is matched
 HAND_EXCLUSIONS = (("uh3004", "depth4", "stn", True), ("uh3005", "depth1", "stn", True),
                    ("uh3010", "depth1", "stn", True), ("uh3012", "depth1", "stn", True))
+
+
+#a retake's mark at the end of its block name: _v2, _v3 (any block), or _2, _1 after an increment's depth
+#(increment2_depth1_2). A stage 2 name like dbs1_2 (lead 1, contact 2) isn't a retake
+_RETAKE = (re.compile(r"_(v\d+)$"), re.compile(r"^increment\d+_?depth\d+_(\d+)$"))
+
+
+def retake_of(block) -> str:
+    """
+    The take mark of a block name: "v2" for increment1_depth1_v2 or STN_dbs1_v2, "2" for increment2_depth1_2, and ""
+    for a first take (increment1_depth1, increment1depth1, contact3, dbs1_2)
+    """
+    for pattern in _RETAKE:
+        found = pattern.search(str(block))
+        if found:
+            return found.group(1)
+    return ""
 
 
 def _text(value) -> str:
@@ -183,7 +202,7 @@ def _erna_rows(block: dict, output: str, branches) -> pd.DataFrame:
                     signal, times_ms = _without_nan_tail(signal, c["times"] * 1000)
                     rows.append({"study_id": labels["study_id"], "stage": labels.get("stage", ""),
                                  "increment": labels.get("increment"), "depth": labels.get("depth", ""),
-                                 "block": labels["block"], "stim_contact": stim, "stim_lead": labels.get("stim_lead"),
+                                 "retake": retake_of(labels["block"]), "block": labels["block"], "stim_contact": stim, "stim_lead": labels.get("stim_lead"),
                                  "branch": branch, "condition": condition, "channel": channel, "nave": c["nave"],
                                  "fs": c["fs"], "_signal": signal, "_times_ms": times_ms})
     table = pd.DataFrame(rows)
@@ -198,7 +217,9 @@ def _long(rows: pd.DataFrame) -> pd.DataFrame:
     #one row per sample, as zscore_baselines and apply_zscore read them; "depth" is the baseline group's depth key
     lengths = rows["_signal"].map(len).to_numpy()
     long = rows.drop(columns=["_signal", "_times_ms"]).loc[rows.index.repeat(lengths)].reset_index(drop=True)
-    long["depth"] = [f"increment{i}_{d}_{lead}" for i, d, lead in zip(long["increment"], long["depth"], long["lead"])]
+    #each take its own ruler (Garrett, 2026-12-15): a retake's mark is in its group key
+    long["depth"] = [f"increment{i}_{d}{'_' + r if r else ''}_{lead}"
+                     for i, d, r, lead in zip(long["increment"], long["depth"], long["retake"], long["lead"])]
     long["time_ms"] = np.concatenate(rows["_times_ms"].to_list())
     long["value"] = np.concatenate(rows["_signal"].to_list())
     long["_row"] = np.repeat(np.arange(len(rows)), lengths)
@@ -247,7 +268,7 @@ def merge_blocks(paths, output: str = "dbs_bipolar", echo=None, exclusions=HAND_
         "measures": one row per ERNA waveform and units ("V", then "z"): KEYS, target, stimulating, nave, units, then
             erna.erna_measures' columns and coastline. Sorted by KEYS and units
         "baselines": the z-score zero of each channel and ruler of each group: study_id, stage, branch, depth (the
-            group key, increment<k>_<depth>_<recording lead>), block, stim_contact, channel, zero, ruler
+            group key, increment<k>_<depth>[_<retake>]_<recording lead>), block, stim_contact, channel, zero, ruler
         "skipped": what wasn't merged and why: path, study_id, block, stim_contact, branch, reason (SKIPPED_COLUMNS)
         "end_ms": the coastline end time used per (study_id, stage, branch, condition)
     }

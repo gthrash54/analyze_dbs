@@ -127,7 +127,7 @@ def test_a_run_with_no_single_pulse_has_no_z_values():
     z, base = stage2._z_rows(part, settings)
     assert z["_why"].str.contains("no single pulse").all() and base.empty
     #and those rows are measured as NaN with that reason, not as the raw signal
-    labels = {"stim_lead": "lead1", "target": "stn", "stimulating": True, "branch": "deartifacted", "nave": 2,
+    labels = {"retake": "", "stim_lead": "lead1", "target": "stn", "stimulating": True, "branch": "deartifacted", "nave": 2,
               "fs": 50000.0}
     out = stage2._measure(z.assign(**labels), {"measure_window_ms": [3.0, 20.0], "max_peaks": 8}, {}, "z")
     assert all(np.isnan(r["rms"]) and r["reason"].startswith("z units: no single pulse") for r in out)
@@ -220,3 +220,10 @@ def test_a_refusal_writes_nothing(made, tmp_path):
     with pytest.raises(ValueError, match="other measure settings"):
         stage2.write_tables([path, peaks], tmp_path / "tables")
     assert not list((tmp_path / "tables").glob("*.csv"))
+
+
+def test_a_retake_is_marked(made, tmp_path):
+    result, path, _, _ = made
+    retake = _relabelled(result, tmp_path, "contact2_v2")
+    t = stage2.stage2_measures([path, retake])["measures"]
+    assert set(zip(t["block"], t["retake"])) == {("contact2", ""), ("contact2_v2", "v2")}
