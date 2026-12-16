@@ -485,15 +485,16 @@ def zscore_baselines(table, pre=(-2,-1), post_ms=5, baseline_condition="single")
     the stimulated contact's row (stim2 dbs_4_3, stim3 dbs_2_4, stim4 dbs_3_2) sit 70 to 137 uV away from 0 in the
     pre window and near 0 in the post window, so their averaged zeros (37, -69 and 49 uV) are levels the signal
     never reaches in the 3 to 20 ms ERNA window.
-    Stage 2: BrainVision epochs start at -1 ms, so the default pre window holds no samples and every channel mean is
-    NaN. Stage 2 needs its own pre window from its measure profile (still to decide). uh3002 has no single pulses.
+    Stage 2: BrainVision epochs start at -1 ms, so the default pre window holds no samples and every channel mean
+    would be NaN. Stage 2 passes pre=() (Garrett, 2026-12-15): no pre window, the channel mean is its post window mean
+    and the SD is pooled from the post windows alone. uh3002 has no single pulses.
     Scope: the table must hold one lead's recordings from one increment, as her files do. Lead and increment are not
     in the labels, so two leads' dbs_3_2 under the same stim contact would be pooled as one channel.
     Units: the value column's (mV in her tables, volts from preprocess_dbs). The SD is in the same units.
     Input:
     table: a pandas DataFrame in long form, one row per sample, with columns study_id, depth, stim_contact, channel,
            condition, time_ms and value. Other columns are ignored
-    pre: (start, end) of the pre window in ms, both ends left out
+    pre: (start, end) of the pre window in ms, both ends left out, or () for none (the post window alone)
     post_ms: the length of the post window in ms, ending at the subject's latest time
     baseline_condition: the condition whose rows set the baseline
     Returns: (channel_means, pooled_sd)
@@ -514,9 +515,11 @@ def zscore_baselines(table, pre=(-2,-1), post_ms=5, baseline_condition="single")
     labels = ["study_id", "depth", "stim_contact", "channel"]
     if table[labels + ["time_ms"]].isna().any().any() or np.isinf(table["value"]).any():
         raise ValueError(f"a {baseline_condition!r} row has a missing label or time, or an infinite value")
-    #per channel pre-window noise
-    pre_window = table[(table["time_ms"] > pre[0]) & (table["time_ms"] < pre[1])]
-    pre_summary = pre_window.groupby(["study_id", "depth", "stim_contact", "channel"])['value'].agg(["mean", 'var', 'count'])
+    #per channel pre-window noise (none when pre is (): stage 2)
+    has_pre = len(pre) > 0
+    if has_pre:
+        pre_window = table[(table["time_ms"] > pre[0]) & (table["time_ms"] < pre[1])]
+        pre_summary = pre_window.groupby(["study_id", "depth", "stim_contact", "channel"])['value'].agg(["mean", 'var', 'count'])
     #per channel post window noise. The end is the latest time with a value: a row left out (NaN throughout) or the NaN
     #tail of a lead trimmed shorter than the other holds no sample in her tables, so it can't move the window
     end = table["time_ms"].where(table["value"].notna()).groupby(table["study_id"]).transform("max")
@@ -525,11 +528,15 @@ def zscore_baselines(table, pre=(-2,-1), post_ms=5, baseline_condition="single")
     #one mean per channel and one SD per depth
     #part a: each channels mean
     #side by side: one row per channel, its pre and post window means as two columns (NaN where a window is missing)
-    both_means = pd.concat([pre_summary["mean"], post_summary["mean"]], axis=1, keys=["pre", "post"])
-    channel_means = both_means.mean(axis=1) #average the means that exist, as her code does (no post: pre alone)
-    channel_means[both_means["pre"].isna()] = np.nan #no pre-window samples: no baseline, as in her code
+    if has_pre:
+        both_means = pd.concat([pre_summary["mean"], post_summary["mean"]], axis=1, keys=["pre", "post"])
+        channel_means = both_means.mean(axis=1) #average the means that exist, as her code does (no post: pre alone)
+        channel_means[both_means["pre"].isna()] = np.nan #no pre-window samples: no baseline, as in her code
+    else: #no pre window: the post window mean alone
+        channel_means = post_summary["mean"].copy()
     #part b: pooled SD per  depth
-    summary = pd.concat([pre_summary, post_summary]) #stacked: pre rows on top of post rows, same columns
+    #stacked: pre rows on top of post rows, same columns
+    summary = pd.concat([pre_summary, post_summary]) if has_pre else post_summary.copy()
     #a window of only NaN values has count 0, and df -1 would take one off the total: it has to add 0, like no window
     summary['df'] = (summary['count']-1).clip(lower=0)
     summary['ss'] = summary['var'] * summary['df']
@@ -578,9 +585,13 @@ def apply_zscore(table, baselines):
 # Sarah's 7 ERNA pairs (M:34-45, 327): the 6 horizontal pairs + c8 minus the c5-c6-c7 ring, as (a, b) = a - b.
 # Same list as preprocess_dbs/rereference.py:21, copied because analyze_dbs does not depend on preprocess_dbs
 ERNA_PAIRS = [(3, 2), (4, 3), (2, 4), (6, 5), (7, 6), (5, 7), (8, 567)]
+# The same 7 pairs as preprocess_dbs names stage 2 (BrainVision) channels, her stage 2 way round (lead1_c2-lead1_c3 =
+# c2 - c3, stage2.STAGE2_PAIRS); 8-567 is the same in both. The measures don't depend on the sign (peaks and troughs
+# are merged, amplitudes are peak to trough), so stage 2 is measured on its own channels, not flipped
+STAGE2_ERNA_PAIRS = [(2, 3), (3, 4), (4, 2), (5, 6), (6, 7), (7, 5), (8, 567)]
 
 
-def select_erna_signals(table, targets, leads=('lead1','lead2')):
+def select_erna_signals(table, targets, leads=('lead1','lead2'), pairs=None):
     """
     Keeps the ERNA channels and labels each row with its lead, its recording target and whether that lead was the one
     being stimulated (Sarah's ERNA script, M:34-45 and M:327 for the pairs, M:253-259 for brain_rec_target, M:262-271
@@ -596,9 +607,8 @@ def select_erna_signals(table, targets, leads=('lead1','lead2')):
     (no stimulation, so no stim_lead) are refused.
     Channel names are preprocess_dbs's stage 1 names (TDT): lead1_c3-lead1_c2 = c3 - c2, the same sign as hers.
     preprocess_dbs names stage 2 (BrainVision) pairs her stage 2 way round (lead1_c2-lead1_c3 = c2 - c3,
-    stage2.rereference_stage2), so on a stage 2 table only 8-567 matches here and the 6 horizontal pairs are dropped:
-    stage 2 measures need their own pair list (not built yet: its measure window is still open). Corrected
-    2026-12-11 (Carbon r7#2): this said both stages used the stage 1 names.
+    stage2.rereference_stage2), so on a stage 2 table only 8-567 matches the default pairs: pass
+    pairs=STAGE2_ERNA_PAIRS for stage 2 (the same 7 pairs, as stage 2 names them; analyze_dbs.stage2 does).
     Differences from her code:
     - channel names are this pipeline's (lead1_c3-lead1_c2 for her dbs_3_2, lead1_c8-lead1_c567 for her dbs_8_567).
       The sign is the same (first contact minus second). The lead comes from the channel name, hers from the file's
@@ -629,6 +639,7 @@ def select_erna_signals(table, targets, leads=('lead1','lead2')):
     targets: a pandas DataFrame with one row per study and columns study_id, target1 and target2, e.g. the clean_dbs
              case table (_cases/cases.csv). target2 can be empty for single-lead studies
     leads: the leads to keep, e.g. ("lead1",) for lead 1 only. One lead as a plain string ("lead1") also works
+    pairs: the (a, b) contact pairs kept, a - b; None for ERNA_PAIRS (stage 1), STAGE2_ERNA_PAIRS for stage 2
     Returns: a new table with only the ERNA-pair rows, in their original order and with their original index, every
     input column, plus lead ("lead1"/"lead2"), target (e.g. "stn") and stimulating (True/False). Columns of those names
     already in the table are replaced. A table with no ERNA-pair channel (e.g. her dbs_3_2 names) gives an empty
@@ -641,7 +652,7 @@ def select_erna_signals(table, targets, leads=('lead1','lead2')):
     #a plain string would be looped over letter by letter ("l", "e", ...) and match no channel
     if isinstance(leads, str):
         leads = (leads,)
-    names = [f'{lead}_c{a}-{lead}_c{b}'for lead in leads for a,b in ERNA_PAIRS]
+    names = [f'{lead}_c{a}-{lead}_c{b}'for lead in leads for a,b in (ERNA_PAIRS if pairs is None else pairs)]
     #copy: new columns go on this table, not on a view of the caller's (pandas 2 warns otherwise)
     erna_signals = table[table['channel'].isin(names)].copy()
     erna_signals['lead'] = erna_signals['channel'].str.split('_').str[0] #"lead1_c3-lead1_c2" -> "lead1"

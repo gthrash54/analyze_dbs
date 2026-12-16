@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+Stage 2 measures (G5, 2026-12-15; Garrett: "same as stage 1", z from the last 5 ms):
+- `stage2.stage2_measures` and `write_tables`: her 7 ERNA pairs as stage 2 names them (`erna.STAGE2_ERNA_PAIRS`) on
+  the stimulated lead, de-artifacted branch, measured as stage 1 (`erna.erna_measures`: 3-20 ms, 600 Hz low-pass, up
+  to 8 peaks; the coastline index with stage 1's end rule), raw and in z units. New tables: stage2_erna_mV.csv,
+  stage2_erna_z.csv, stage2_baselines_mV.csv, stage2_end_ms.csv, stage2_measure_skipped.csv. Rest isn't measured;
+  the sham singles are
+- z baseline per recording and stim contact: each channel's zero from its single pulses' last 5 ms, one ruler pooled
+  over the run's channels. `erna.zscore_baselines(pre=())` takes the post window alone (stage 2 epochs start at -1 ms,
+  so stage 1's -2 to -1 ms has no samples)
+- `erna.select_erna_signals(pairs=)` picks another pair list; the default is still her stage 1 pairs
+- Files run before the stage 2 measures were chosen are listed as skipped, not measured
+
 Waveform tables for plots (2026-12-11):
 - `merge.increment_waveforms`: the stage 1 increment ERNA waveforms as one long table in mV, one row per sample, for
   plots, as crosstalk, cortical and stage 2 already had. Picked by branch, condition, channel and stim contact before
