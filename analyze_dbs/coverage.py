@@ -23,9 +23,10 @@ COVERAGE = [
      "stim": "a TDT store per pulse, with count and period, all confirmed",
      "profile": "stage1", "code": "",
      "outcome": "full path: done or partial, both artifact branches, block files; refused with a code where a case "
-                "rule fails (stim contacts not 2-3-4, case status not match, unknown lead model)",
-     "real_run": "uh3021 increment1_depth1",
-     "planned": "uh3021 increment2, uh3015, uh3010/uh3004 split blocks, uh3002, uh3006 once downloaded (U7-U9)"},
+                "rule fails (stim contacts not given, case status not match, unknown lead model); a retake of some "
+                "contacts runs under the contacts the block table lists",
+     "real_run": "the 200 UH increment blocks of 21 studies copied from Box (2026-12-14)",
+     "planned": "uh3002 and uh3003 (switching headstage: contacts from the ChnA store, leads and ECoG on two streams)"},
     {"family": "TDT crosstalk", "cohorts": ("uh",), "stage": "stage1", "block": "crosstalk",
      "stim": "a TDT store per pulse per voice (A on lead 1, B on lead 2), with count; the lab's uh3_crosstalk_noSwitch "
              "sequence (63 conditions x 15)",
