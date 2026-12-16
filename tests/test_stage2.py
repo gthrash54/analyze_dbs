@@ -91,8 +91,9 @@ def test_the_measures_are_stage_1s_on_her_7_pairs(made):
     single = read_block(path)["segments"]["stim2"]["outputs"]["dbs_bipolar"]["deartifacted"]["conditions"]["single"]
     data, names = np.asarray(single["data"]), list(single["channels"])
     b = m["baselines"].set_index("channel")
-    times = np.asarray(single["times"]) * 1000
+    times = np.round(np.asarray(single["times"]) * 1000, 6) #the edge at 45 ms is out by the rule, not by float noise
     post = times > times[-1] - 5
+    assert post.sum() == 250 #5 ms at 50 kHz
     assert b.loc["lead1_c3-lead1_c4", "zero"] == pytest.approx(data[names.index("lead1_c3-lead1_c4")][post].mean())
     windows = [data[names.index(c)][post] for c in b.index]
     pooled = np.sqrt(sum(((w - w.mean()) ** 2).sum() for w in windows) / sum(len(w) - 1 for w in windows))
@@ -120,11 +121,16 @@ def test_a_file_run_before_the_measures_were_chosen_is_listed_not_measured(made,
 def test_a_run_with_no_single_pulse_has_no_z_values():
     import numpy as np
     part = pd.DataFrame({"study_id": "s", "block": "b", "stim": "stim3", "lead": "lead1", "channel": ["x", "y"],
-                         "condition": "pair_isi2", "_signal": [np.ones(30), np.zeros(30)],
-                         "_times_ms": [np.arange(30.0)] * 2})
+                         "condition": "pair_isi2", "_signal": [np.ones(1300), np.zeros(1300)],
+                         "_times_ms": [-1 + np.arange(1300) * 0.02] * 2}) #50 kHz, -1 to 25 ms
     settings = {"zscore_baseline_condition": "single", "zscore_pre_ms": [], "zscore_post_ms": 5}
     z, base = stage2._z_rows(part, settings)
     assert z["_why"].str.contains("no single pulse").all() and base.empty
+    #and those rows are measured as NaN with that reason, not as the raw signal
+    labels = {"stim_lead": "lead1", "target": "stn", "stimulating": True, "branch": "deartifacted", "nave": 2,
+              "fs": 50000.0}
+    out = stage2._measure(z.assign(**labels), {"measure_window_ms": [3.0, 20.0], "max_peaks": 8}, {}, "z")
+    assert all(np.isnan(r["rms"]) and r["reason"].startswith("z units: no single pulse") for r in out)
 
 
 def test_the_measure_tables_are_written_in_mV(made):
@@ -133,8 +139,13 @@ def test_the_measure_tables_are_written_in_mV(made):
     back = pd.read_csv(folder / "tables2" / "stage2_erna_mV.csv")
     m = stage2.stage2_measures([path])["measures"]
     raw = m[m["units"] == "V"].reset_index(drop=True)
-    assert len(back) == len(raw) and back["rms"].to_numpy() == pytest.approx(raw["rms"].to_numpy() * 1000, nan_ok=True)
-    assert back["latencies_1"].to_numpy() == pytest.approx(raw["latencies_1"].to_numpy(), nan_ok=True)
+    assert len(back) == len(raw)
+    for column in ("rms", "coastline", "amplitudes_1"): #volts to mV
+        assert back[column].to_numpy() == pytest.approx(raw[column].to_numpy() * 1000, nan_ok=True)
+    assert back["latencies_1"].to_numpy() == pytest.approx(raw["latencies_1"].to_numpy(), nan_ok=True) #ms stay ms
+    base = pd.read_csv(folder / "tables2" / "stage2_baselines_mV.csv")
+    volts = stage2.stage2_measures([path])["baselines"]
+    assert base[["zero", "ruler"]].to_numpy() == pytest.approx(volts[["zero", "ruler"]].to_numpy() * 1000)
     for name in ("erna_z", "baselines_mV", "end_ms", "measure_skipped"):
         assert (folder / "tables2" / f"stage2_{name}.csv").exists() and name in t
 
@@ -157,7 +168,55 @@ def test_each_recording_lead_has_its_own_ruler(tmp_path):
     m = stage2.stage2_measures([path])
     b, t = m["baselines"], m["measures"]
     assert set(b["lead"]) == {"lead1", "lead2"} and (b.groupby("lead")["ruler"].nunique() == 1).all()
+    #each lead's ruler is pooled over its own channels' single-pulse windows only
+    import numpy as np
+    from analyze_dbs.blocks import read_block
+    single = read_block(path)["segments"]["stim3"]["outputs"]["dbs_bipolar"]["deartifacted"]["conditions"]["single"]
+    data, names = np.asarray(single["data"]), list(single["channels"])
+    times = np.round(np.asarray(single["times"]) * 1000, 6)
+    post = times > times[-1] - 5
+    for lead, part in b.groupby("lead"):
+        windows = [data[names.index(c)][post] for c in part["channel"]]
+        pooled = np.sqrt(sum(((w - w.mean()) ** 2).sum() for w in windows) / sum(len(w) - 1 for w in windows))
+        assert part["ruler"].iloc[0] == pytest.approx(pooled)
     assert (b[b["lead"] == "lead2"]["channel"].str.startswith("lead2_")).all()
     other = t[t["lead"] == "lead2"]
     assert set(other["stimulating"]) == {False} and set(other["target"]) == {"gpi"}
     assert set(t[t["lead"] == "lead1"]["stimulating"]) == {True}
+
+
+def _relabelled(result, tmp_path, name, **changes):
+    #the made-up recording again under another block name, with its block labels or run settings changed
+    import json
+    from preprocess_dbs.run import WRITTEN_OUTPUTS
+    settings = dict(json.loads(result["run"]["settings"]), **changes.pop("settings", {}))
+    copy = dict(result, block=dict(result["block"], block=name, **changes),
+                run=dict(result["run"], settings=json.dumps(settings)))
+    return block_file.write_block(copy, tmp_path / f"{name}.h5", outputs=WRITTEN_OUTPUTS["stage2"])
+
+
+def test_a_window_erna_measures_cant_measure_and_disagreeing_targets_are_refused(made, tmp_path):
+    result, path, _, _ = made
+    other_window = _relabelled(result, tmp_path, "w", settings={"measure_window_ms": [2.8, 20.0]})
+    with pytest.raises(ValueError, match="3 to 20 ms only"):
+        stage2.stage2_measures([other_window])
+    other_target = _relabelled(result, tmp_path, "t", target1="GPi")
+    with pytest.raises(ValueError, match="disagree on its targets"):
+        stage2.stage2_measures([path, other_target])
+
+
+def test_nothing_measured_still_writes_tables_that_read_back(made, tmp_path):
+    result, _, other, _ = made
+    old = _relabelled(result, tmp_path, "old", settings={"zscore_post_ms": "REQUIRED"})
+    stage2.write_tables([old, other], tmp_path / "tables")
+    for name in ("erna_mV", "erna_z", "baselines_mV", "measure_skipped"):
+        back = pd.read_csv(tmp_path / "tables" / f"stage2_{name}.csv")
+        assert list(back.columns) and (name == "measure_skipped") == (len(back) > 0)
+
+
+def test_a_refusal_writes_nothing(made, tmp_path):
+    result, path, _, _ = made
+    peaks = _relabelled(result, tmp_path, "p", settings={"max_peaks": 4})
+    with pytest.raises(ValueError, match="other measure settings"):
+        stage2.write_tables([path, peaks], tmp_path / "tables")
+    assert not list((tmp_path / "tables").glob("*.csv"))

@@ -17,7 +17,8 @@ False. Rest isn't measured (no pulse at time 0); the sham singles
 - coastline end: per subject, branch and condition, the latest time with a sample across the subject's stage 2
   waveforms of that condition (stage 1's rule, merge.py), so the files are read twice
 The settings come from each file's profile, and every file must have been run with one set (as merge.merge_blocks):
-files run before the stage 2 measures were chosen are listed in skipped, not measured.
+files run before the stage 2 measures were chosen are listed in skipped, not measured. A subject's files must agree
+on its targets. Partial files are measured and their reasons listed (the runs or conditions they lack).
 
 Time 0 is the epoch's own pulse (her TTL, 1 ms after the epoch start), in both branches: her export axis is fixed
 there. In the de-artifacted branch the template was moved by her +-1 sample shift before it was subtracted, so the
@@ -137,8 +138,9 @@ def stage2_waveforms(paths, output="dbs_bipolar", branch="deartifacted", conditi
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=columns)
 
 
-def _measure_settings(block) -> tuple:
-    #the file's profile settings the measures read, or (None, why it can't be measured)
+def _measure_settings(block, path="") -> tuple:
+    #the file's profile settings the measures read, or (None, why) for a file run before they were chosen. A chosen
+    #window erna_measures can't measure raises, as merge.merge_blocks does
     s = block["provenance"]["settings"] or {}
     values = {name: s.get(name) for name in MERGE_SETTINGS}
     missing = [n for n, v in values.items() if v is None or v == "REQUIRED"]
@@ -146,7 +148,8 @@ def _measure_settings(block) -> tuple:
         return None, f"its profile hasn't chosen {', '.join(missing)}: run it again with a preprocess_dbs that has"
     #erna_measures' RMS and peaks use their own fixed 3-20 ms window
     if [float(v) for v in values["measure_window_ms"]] != [3.0, 20.0]:
-        return None, f"measure window {values['measure_window_ms']} ms; erna.erna_measures measures 3 to 20 ms only"
+        raise ValueError(f"{path}: measure window {values['measure_window_ms']} ms; erna.erna_measures measures 3 to "
+                         "20 ms only")
     return values, ""
 
 
@@ -267,34 +270,45 @@ def stage2_measures(paths) -> dict:
               "baselines": each channel's zero and its run and lead's ruler (volts): BASELINE_COLUMNS,
               "end_ms": the coastline end used per study_id, branch and condition,
               "skipped": files, runs and branches not measured and why (MEASURE_SKIPPED_COLUMNS)}
-    Raises ValueError for a recording given twice (as stage2_index) or files run with different measure settings
+    Raises ValueError for a recording given twice (as stage2_index), files run with different measure settings or a
+        window erna_measures can't measure, a subject whose files disagree on its targets, or a file that changed
+        between the two passes
     """
-    skipped, chosen, end_ms, measured = [], None, {}, []
-    #pass 1: which files can be measured, and the coastline end times across every subject's waveforms
+    skipped, chosen, end_ms, measured, targets = [], None, {}, {}, {}
+    #pass 1: which files can be measured, and the coastline end times across every subject's waveforms. Refused files
+    #and other profiles are listed; a partial file is measured, and its reason listed (runs or conditions it lacks)
     pass_one = []
     for path, block in _readable(paths, pass_one):
-        settings, why = _measure_settings(block)
+        settings, why = _measure_settings(block, path)
         labels = block["block"]
         if settings is None:
             skipped.append({"path": path, "study_id": labels.get("study_id", ""), "block": labels.get("block", ""),
                             "stim": "", "branch": "", "reason": why})
+            del block
             continue
         if chosen is not None and settings != chosen:
             raise ValueError(f"{path} was run with other measure settings than the files before it: measure one "
                              "run's block files at a time")
         chosen = settings
+        #a subject's targets label every row: its files must agree (as merge.merge_blocks)
+        key, value = labels.get("study_id", ""), (labels.get("target1", ""), labels.get("target2", ""))
+        if targets.setdefault(key, value) != value:
+            raise ValueError(f"{key}'s stage 2 files disagree on its targets ({targets[key]} and {value})")
         rows = _erna_rows(block, settings)
-        for key, end in _ends(rows).items():
-            end_ms[key] = max(end, end_ms.get(key, -np.inf))
-        measured.append(path)
-        del rows
-    skipped += [{**s, "stim": "", "branch": ""} for s in pass_one if not s["reason"].startswith("partial")]
+        for k, end in _ends(rows).items():
+            end_ms[k] = max(end, end_ms.get(k, -np.inf))
+        measured[path] = (block["status"], block["provenance"].get("config_hash"), labels.get("block", ""))
+        del rows, block
+    skipped += [{**s, "stim": "", "branch": ""} for s in pass_one]
     #pass 2: each file's waveforms measured raw, then z-scored by run and measured again
     measures, baselines = [], []
-    for path, block in _readable(measured, []):
+    for path, block in _readable(list(measured), []):
+        labels = block["block"]
+        if (block["status"], block["provenance"].get("config_hash"), labels.get("block", "")) != measured[path]:
+            raise ValueError(f"{path} changed between the two passes: measure files no job is writing")
         rows = _erna_rows(block, chosen, skipped, path)
+        del block
         if rows.empty:
-            labels = block["block"]
             skipped.append({"path": path, "study_id": labels.get("study_id", ""), "block": labels.get("block", ""),
                             "stim": "", "branch": "", "reason": "no ERNA pair among its measured waveforms"})
             continue
@@ -303,7 +317,8 @@ def stage2_measures(paths) -> dict:
             z, base = _z_rows(part, chosen)
             measures += _measure(z, chosen, end_ms, "z")
             baselines.append(base)
-    table = pd.DataFrame(measures)
+    #an empty result keeps its label columns, so its CSV reads back
+    table = pd.DataFrame(measures) if measures else pd.DataFrame(columns=MEASURE_KEYS + ["nave", "units"])
     if not table.empty:
         table = table.sort_values(MEASURE_KEYS + ["units"], kind="stable").reset_index(drop=True)
     base = [b for b in baselines if not b.empty]
@@ -325,10 +340,9 @@ def write_tables(paths, out_dir) -> dict:
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    paths = list(paths) #read twice (index, measures): an iterator would be used up
+    paths = list(paths) #read by the index and twice by the measures: an iterator would be used up
+    #every table is made before any is written, so a refusal leaves the folder as it was
     tables = stage2_index(paths)
-    tables["index"].to_csv(out_dir / "stage2_index.csv", index=False)
-    tables["skipped"].to_csv(out_dir / "stage2_skipped.csv", index=False)
     m = stage2_measures(paths)
     t = m["measures"]
     raw = t[t["units"] == "V"].drop(columns="units") if not t.empty else t
@@ -341,6 +355,8 @@ def write_tables(paths, out_dir) -> dict:
         base[column] = base[column] * 1000
     tables.update(erna_mV=raw.reset_index(drop=True), erna_z=z.reset_index(drop=True), baselines_mV=base,
                   end_ms=m["end_ms"], measure_skipped=m["skipped"])
+    tables["index"].to_csv(out_dir / "stage2_index.csv", index=False)
+    tables["skipped"].to_csv(out_dir / "stage2_skipped.csv", index=False)
     for name in ("erna_mV", "erna_z", "baselines_mV", "end_ms", "measure_skipped"):
         tables[name].to_csv(out_dir / f"stage2_{name}.csv", index=False, float_format=FLOAT_FORMAT)
     return tables

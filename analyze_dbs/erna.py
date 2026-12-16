@@ -515,6 +515,9 @@ def zscore_baselines(table, pre=(-2,-1), post_ms=5, baseline_condition="single")
     labels = ["study_id", "depth", "stim_contact", "channel"]
     if table[labels + ["time_ms"]].isna().any().any() or np.isinf(table["value"]).any():
         raise ValueError(f"a {baseline_condition!r} row has a missing label or time, or an infinite value")
+    #window edges compared on times rounded to 1e-6 ms: a sample that sits on an edge (stage 2 at 50 kHz: 45.00 ms is
+    #end - 5 ms) is then in or out by the rule, not by float noise in a rebuilt time axis (49.99999999999999 for 50)
+    table = table.assign(time_ms=table["time_ms"].round(6))
     #per channel pre-window noise (none when pre is (): stage 2)
     has_pre = len(pre) > 0
     if has_pre:
