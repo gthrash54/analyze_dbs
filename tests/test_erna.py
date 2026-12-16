@@ -1486,3 +1486,34 @@ def test_zscore_end_ignores_samples_without_a_value():
     m2, s2 = zscore_baselines(pd.concat([real, empty, tail]))
     assert m2.drop(("s", "d", "stim2", "b"), errors="ignore").equals(m1)
     assert s2.equals(s1)
+
+
+
+def test_zscore_baselines_with_no_pre_window_uses_the_post_window_alone():
+    #stage 2 (epochs from -1 ms): pre=() gives each channel its post window mean and the SD pooled from the post windows
+    rng = np.random.default_rng(3)
+    times = np.arange(-1.0, 10.0, 0.5)
+    parts = []
+    for channel, level in (("a", 1.0), ("b", -2.0)):
+        values = level + rng.standard_normal(len(times))
+        parts.append(pd.DataFrame({"study_id": "s", "depth": "rec/stim3", "stim_contact": "stim3", "channel": channel,
+                                   "condition": "single", "time_ms": times, "value": values}))
+    table = pd.concat(parts, ignore_index=True)
+    means, sds = zscore_baselines(table, pre=(), post_ms=5)
+    post = table[table["time_ms"] > 9.5 - 5]
+    assert means[("s", "rec/stim3", "stim3", "a")] == pytest.approx(post[post["channel"] == "a"]["value"].mean())
+    assert means[("s", "rec/stim3", "stim3", "b")] == pytest.approx(post[post["channel"] == "b"]["value"].mean())
+    ss = sum(((g - g.mean()) ** 2).sum() for _, g in post.groupby("channel")["value"])
+    assert sds[("s", "rec/stim3")] == pytest.approx(np.sqrt(ss / (len(post) - 2)))
+    #the default pre window has no samples before -1 ms: every mean NaN, as hers
+    assert zscore_baselines(table)[0].isna().all()
+
+
+def test_select_erna_signals_takes_the_stage_2_names_when_asked():
+    table = pd.DataFrame({"study_id": "uh1", "stim_lead": "lead1",
+                          "channel": ["lead1_c2-lead1_c3", "lead1_c3-lead1_c2", "lead1_c8-lead1_c567"]})
+    targets = pd.DataFrame([{"study_id": "uh1", "target1": "STN", "target2": ""}])
+    assert list(erna_module.select_erna_signals(table, targets)["channel"]) == ["lead1_c3-lead1_c2",
+                                                                               "lead1_c8-lead1_c567"]
+    stage2 = erna_module.select_erna_signals(table, targets, pairs=erna_module.STAGE2_ERNA_PAIRS)
+    assert list(stage2["channel"]) == ["lead1_c2-lead1_c3", "lead1_c8-lead1_c567"]
