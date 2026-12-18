@@ -244,3 +244,12 @@ def test_a_refused_copy_gives_the_same_tables_whichever_name_sorts_first(tables,
     pd.testing.assert_frame_equal(first["baselines"], second["baselines"])
     assert len(first["skipped"]) == 1 and first["skipped"]["reason"].iloc[0].startswith("refused E119")
     assert len(crosstalk.crosstalk_waveforms([done, before])) == len(crosstalk.crosstalk_waveforms([done]))
+
+
+def test_pair_gaps_are_the_protocols():
+    #the plots mark a pair's second pulse from this table: it has to be the one the blocks were labelled with
+    assert crosstalk.PAIR_GAPS_MS == pp_crosstalk.PAIR_GAPS_MS
+    assert crosstalk.pair_gap_ms("pp17_3") == 4.81 and crosstalk.pair_gap_ms("pp23_1") == 15.38
+    assert crosstalk.pair_gap_ms("single_1") is None and crosstalk.pair_gap_ms("bursthf_3") is None
+    with pytest.raises(ValueError, match="pp50_1"):
+        crosstalk.pair_gap_ms("pp50_1")

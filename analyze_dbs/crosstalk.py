@@ -18,8 +18,12 @@ signals is an increment-table rule, not used here).
 
 What time 0 is, and what a waveform holds (read before comparing conditions):
 - a single: its own pulse's artifact peak
-- a pair (ppN_v): the first pulse's; the second pulse stays in the waveform (no single subtracted), so at gaps under
-  20 ms (every pair but pp23) its artifact and response fall inside the 3-20 ms measure window
+- a pair (ppN_v): the first pulse's. The second pulse stays in the waveform (no single subtracted), PAIR_GAPS_MS
+  after the first, and its artifact is in the 3-20 ms measure window for most pairs. pp16 to pp23 (3.85 to 15.38 ms)
+  put the artifact's peak inside it. pp14 (2.88 ms) peaks just before the window, and most of that artifact is
+  inside. pp1 to pp10 (0.25 to 1.92 ms) peak before 3 ms and can leave a tail inside. By the gaps alone, the window
+  that follows the second pulse (from 3 ms after it) starts 3.25 to 18.38 ms in, inside the measure window for every
+  pair. That is arithmetic on the gaps, not a measured onset of a response
 - a burst pulse (burst<hf|lf>_v, pulse k): pulse k's own; in an interleaved burst (_3, _4) that pulse is one voice's
   (burstlf_3 pulse 2 is B's), though voices and lead_fires describe the whole burst
 Burst pulses whose epoch ends before 20 ms keep their row with no measures and the reason (HF _1/_2/_5 pulses 1-9, LF
@@ -63,6 +67,10 @@ LABELS = ["study_id", "block", "condition", "pulse", "channel", "lead", "target"
 SKIPPED_COLUMNS = ["path", "study_id", "block", "reason"]
 BASELINE_COLUMNS = ["study_id", "block", "lead", "channel", "single", "zero", "ruler"]
 COASTLINE_NOISE_MS = 7.0
+#ppN: the programmed gap between a pair's two pulses, in ms (preprocess_dbs.crosstalk.PAIR_GAPS_MS: a test holds the
+#two equal). The pulse times logged in the 8 standard blocks put the gaps within 0.03 ms of these (preprocess_dbs).
+#That is the stimulation log, not where the second artifact peaks in an averaged waveform
+PAIR_GAPS_MS = {1: 0.25, 5: 0.96, 10: 1.92, 14: 2.88, 16: 3.85, 17: 4.81, 18: 5.77, 19: 6.73, 20: 7.69, 23: 15.38}
 
 
 def split_condition(name: str) -> tuple:
@@ -71,6 +79,19 @@ def split_condition(name: str) -> tuple:
     if parts[0].startswith("burst") and len(parts) == 3:
         return f"{parts[0]}_{parts[1]}", int(parts[2])
     return name, None
+
+
+def pair_gap_ms(condition: str):
+    """
+    The programmed gap in ms between the two pulses of a pair condition: pp17_3 -> 4.81. None for a single or a burst
+    Raises ValueError for a pair whose gap isn't in PAIR_GAPS_MS (another protocol)
+    """
+    kind = condition.split("_")[0]
+    if not kind.startswith("pp"):
+        return None
+    if not kind[2:].isdigit() or int(kind[2:]) not in PAIR_GAPS_MS:
+        raise ValueError(f"{condition!r} isn't a pair of this protocol (pp{', pp'.join(map(str, PAIR_GAPS_MS))})")
+    return PAIR_GAPS_MS[int(kind[2:])]
 
 
 def _rows(block: dict, output: str, every_channel: bool = False) -> list:

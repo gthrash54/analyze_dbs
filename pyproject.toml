@@ -12,6 +12,7 @@ dependencies = ["numpy>=2.0", "scipy", "pandas", "h5py"] #numpy 2 for np.concat;
 
 [project.optional-dependencies]
 dev = ["pytest"] #only needed to run the tests
+plots = ["matplotlib>=3.8"] #only analyze_dbs.plots needs it: the cluster jobs run without it
 
 [tool.setuptools]
 packages = ["analyze_dbs"]
