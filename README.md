@@ -139,12 +139,16 @@ waves = crosstalk.crosstalk_waveforms([path])   # every condition of one block: 
 clocks = crosstalk.crosstalk_clocks([path])     # the sample each waveform was lined up on
 fig = plots.crosstalk_singles_page(waves)
 fig = plots.crosstalk_pairs_page(waves, "c6-c5", clocks)
-fig.savefig("uh3012_pairs_6-5.png", dpi=130)
+fig = plots.crosstalk_burst_lf_page(waves, "c6-c5", clocks)
+fig = plots.crosstalk_burst_hf_page(waves, "c6-c5")
+fig.savefig("uh3012_burst_hf_6-5.png", dpi=130)
 ```
 
-`crosstalk_singles_page` has a row per channel and a column per single. `crosstalk_pairs_page` is one channel: a
-row of panels per recording lead, a column per variant (who fires first, who second), and in each panel the gaps
-stacked from shortest to longest under the single pulse.
+`crosstalk_singles_page` has a row per channel and a column per single. The other three are one channel each, with
+a row of panels per recording lead and a column per variant (who fires). `crosstalk_pairs_page` stacks the gaps
+from shortest to longest under the single pulse. `crosstalk_burst_lf_page` stacks the 10 cycles of a 43 Hz burst,
+with a strip under each panel for what follows the last pulse. `crosstalk_burst_hf_page` joins the pulses of a
+130 Hz burst in the order they were given, with time 0 at the last pulse.
 
 - Each trace is hidden from 1 ms before a pulse to 2.5 ms after it (`plots.hide_pulses`). The artifact is hidden,
   not removed, and nothing else is done to the data.
@@ -159,8 +163,15 @@ stacked from shortest to longest under the single pulse.
   in blue (`plots.typical_size`), with a scale bar. A trace may run into the rows next to it. It is cut only where
   it is more than two rows from its own zero line, and the small print then says how many traces were cut.
   `plots.draw_stack` draws one such panel from any rows.
-- Other conditions and channels in the table are passed over. A waveform the block doesn't have leaves its place
-  empty.
+- A page takes the table of one block of one patient. Other conditions and channels in it are passed over, and a
+  second block anywhere in it is refused. A waveform the block doesn't have leaves its place empty, and a panel
+  with nothing to draw says "no waveform".
+- On a burst page gray is the single of the voice that fired the pulse, alone. Where the leads take turns, a cycle
+  of a 43 Hz burst is one pulse of each voice, the second put on the first one's clock, and a row stops where the
+  next cycle's waveform starts. A 130 Hz burst that takes turns shows its last pulse only: the block files hold no
+  other, and the panel says so. Its gray marks are the earlier pulses at their programmed times.
+- On the burst pages `hide_ms` has to fit between where a pulse's waveform starts (2 ms before the pulse) and
+  where the next one's does. The limits of a strip or a 130 Hz panel are set by the blue traces only.
 
 Measures across patients:
 

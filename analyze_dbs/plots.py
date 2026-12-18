@@ -72,8 +72,9 @@ RESPONSE_MS = (3.0, 20.0) #the measure window after a pulse (erna.filtered_erna_
 #artifact leaves the baseline 0.7 to 0.8 ms before its peak (0.5 mV by 0.5 ms before)
 LEAD_IN_MS = 1.0
 PAD = 0.10 #room left over the largest response
-#the stacked crosstalk pages (crosstalk_singles_page, crosstalk_pairs_page): the look Garrett approved on 2026-12-17
-#in his crosstalk atlas notebook. One color for the data, gray for the single pulse it is compared with
+#the crosstalk pages (crosstalk_singles_page, crosstalk_pairs_page, crosstalk_burst_lf_page,
+#crosstalk_burst_hf_page): the look Garrett approved on 2026-12-17 in his crosstalk atlas notebook. One color for the
+#data, gray for the single pulse it is compared with
 PAGE_STYLE = {"font.size": 9, "axes.edgecolor": "#e6e6e6", "axes.labelcolor": "#666666", "xtick.color": "#666666",
               "ytick.color": "#666666", "axes.titlecolor": "#191919", "axes.titlesize": 10, "axes.spines.top": False,
               "axes.spines.right": False, "figure.facecolor": "white", "axes.facecolor": "white", "figure.dpi": 80}
@@ -87,6 +88,8 @@ BAND_COLOR = "#f3f3f3" #the span where every trace of a panel is hidden
 HIDE_MS = (-1.0, 2.5)
 SPREAD = 2.2 #the step between stacked traces, in typical sizes (typical_size)
 STACK_REACH = 2.0 #a stacked trace is cut where it is further than this many steps from its own zero line
+TAIL_MS = 60.0 #how long a burst page follows the response after the last pulse
+STARTS_MS = 2.0 #a stored waveform starts this long before its pulse (preprocess_dbs: epochs start 2 ms before)
 PAGE_PAD = 0.25 #room left over the largest response in a panel of a page
 SINGLE_OF_VOICE = {"A": "single_1", "B": "single_2", "AB": "single_5"} #the single pulse of each voice
 PATIENT_COLOR = "#9a9a9a" #a patient's line where patients aren't told apart by color
@@ -974,8 +977,12 @@ def _block_traces(data, pair: str, value: str = "value_mV") -> dict:
 def _block_clocks(clocks, study, block, pair: str) -> dict:
     #crosstalk.crosstalk_clocks' rows for one pair of one block: {(condition, pulse, lead): (clock_sample, fs)}.
     #Empty when it holds none: _clock_shift_ms refuses when a clock is needed
+    columns = getattr(clocks, "columns", None)
+    if columns is None:
+        raise ValueError(f"clocks must be the table of crosstalk.crosstalk_clocks for this block, not "
+                         f"{type(clocks).__name__}")
     for column in crosstalk.CLOCK_COLUMNS:
-        if column not in clocks.columns:
+        if column not in columns:
             raise ValueError(f"clocks has no {column!r} column: it is the table of crosstalk.crosstalk_clocks")
     part = clocks[(clocks["study_id"] == study) & (clocks["block"] == block)]
     part = part[part["channel"].map(pair_name) == pair]
@@ -1019,29 +1026,31 @@ def _lead_words(lead: str, targets: dict) -> str:
     return short if short.startswith("lead ") else f"{short} lead"
 
 
-def _page_columns(data) -> None:
-    #a page's table: the columns of crosstalk.crosstalk_waveforms it reads, and at least one row
+def _page_columns(data) -> tuple:
+    #a page's table, checked before anything is picked from it: the columns of crosstalk.crosstalk_waveforms a page
+    #reads, at least one row, and one block of one patient in the whole table, whatever the page goes on to draw.
+    #Returns (study, block)
     for column in ("study_id", "block", "condition", "channel", "lead", "time_ms", "value_mV"):
         if column not in data.columns:
             raise ValueError(f"the table has no {column!r} column (it has: {', '.join(map(str, data.columns))})")
     if len(data) == 0:
         raise ValueError("no rows to draw")
-
-
-def _page_setup(data, pairs) -> tuple:
-    #what every page needs from the rows it draws: (study, block, targets, pairs), the pairs asked for checked
-    _page_columns(data)
     blocks = data[["study_id", "block"]].drop_duplicates()
     if len(blocks) != 1:
         shown = ", ".join(f"{s} {b}" for s, b in blocks.head(4).itertuples(index=False))
         raise ValueError(f"a page draws one block of one patient, and this table holds {len(blocks)} ({shown}): "
                          f"pick one")
+    return tuple(blocks.iloc[0])
+
+
+def _page_setup(data, pairs) -> tuple:
+    #what every page needs from the rows it draws: (study, block, targets, pairs), the pairs asked for checked
+    study, block = _page_columns(data)
     held = sorted({pair_name(channel) for channel in pd.unique(data["channel"])}, key=_pair_order)
     pairs = held if pairs is None else list(pairs)
     missing = [pair for pair in pairs if pair not in held]
     if missing:
         raise ValueError(f"no rows of pair {', '.join(missing)} (the table holds: {', '.join(held)})")
-    study, block = blocks.iloc[0]
     return study, block, _lead_targets(data), pairs
 
 
@@ -1244,6 +1253,357 @@ def crosstalk_pairs_page(data, pair: str, clocks, *, xlim=(-2.0, 40.0), hide_ms=
                           "After the second pulse, blue still carries the tail of the first pulse's response."
                           + _cut_note(drawn)],
                          ("the pair", "the second pulse's single, alone, moved to the second pulse"))
+            fig.draw_without_rendering()
+    except Exception:
+        plt.close(fig)
+        raise
+    return fig
+
+
+def _burst_setup(data, pair: str, rate: str) -> tuple:
+    #what a burst page draws from: (study, block, targets, the rows drawn, their traces, the leads with a burst)
+    _page_columns(data)
+    is_pair = data["channel"].map(pair_name) == pair
+    study, block, targets, _ = _page_setup(data[is_pair] if is_pair.any() else data, [pair]) #or says what it holds
+    names = [f"burst{rate}_{variant}" for variant in (1, 2, 3, 4, 5)]
+    data = data[is_pair & data["condition"].isin([*SINGLE_OF_VOICE.values(), *names])]
+    #a burst row's pulse is a whole number of its burst: the page places a pulse by its number
+    burst = data[data["condition"].isin(names)]
+    if len(burst):
+        if "pulse" not in burst:
+            raise ValueError("the table has no 'pulse' column to say which pulse of a burst a row is")
+        number = pd.to_numeric(burst["pulse"], errors="coerce").to_numpy(float)
+        last = burst["condition"].map({name: crosstalk.BURST_PULSES * (2 if _variant(name) in (3, 4) else 1)
+                                       for name in names}).to_numpy(float)
+        with np.errstate(invalid="ignore"):
+            wrong = ~((number == np.round(number)) & (number >= 1) & (number <= last))
+        if wrong.any():
+            shown = sorted({f"{c} pulse {p}" for c, p in zip(burst["condition"][wrong], burst["pulse"][wrong])})
+            raise ValueError(f"not a pulse of its burst: {', '.join(shown[:4])} (a burst's pulses are 1 to "
+                             f"{crosstalk.BURST_PULSES}, or 1 to {2 * crosstalk.BURST_PULSES} where the leads take "
+                             f"turns)")
+    traces = _block_traces(data, pair) if len(data) else {}
+    leads = sorted({lead for condition, pulse, lead in traces if condition in names and pulse is not None})
+    if not leads:
+        raise ValueError(f"the table holds no pulse of a burst{rate}_v condition for {pair}")
+    return study, block, targets, data, traces, leads
+
+
+def _burst_titles(targets: dict) -> dict:
+    #a burst variant in words: who fires
+    a, b = _voice_name("A", targets), _voice_name("B", targets)
+    return {1: f"{a} fires", 2: f"{b} fires", 3: f"taking turns, {a} first", 4: f"taking turns, {b} first",
+            5: "both fire together"}
+
+
+def _single_ends(traces: dict, leads: list, until: float) -> str:
+    #what a burst page says when a gray single stops before the page does (until, ms after the last pulse): its
+    #waveform is shorter than what follows a burst
+    ends = sorted({round(float(t[-1])) for (condition, pulse, lead), (t, _) in traces.items()
+                   if pulse is None and lead in leads and len(t) and t[-1] < until})
+    if not ends:
+        return ""
+    return (f" The single's waveform ends at {ends[0]:g} ms." if len(ends) == 1
+            else f" The singles' waveforms end at {ends[0]:g} to {ends[-1]:g} ms.")
+
+
+def _joined_hide(hide_ms, gap_ms: float) -> None:
+    """
+    Checks the hidden span of a page that joins pulses. Each pulse is drawn until the next one's waveform starts,
+    STARTS_MS before that pulse (gap_ms after its own), and is hidden around its own pulse only
+    Raises ValueError for a span that starts before a waveform does or ends after the next one starts: samples of
+        one pulse would then show inside the pale band of another
+    """
+    low, high = float(hide_ms[0]), float(hide_ms[1])
+    if not -STARTS_MS <= low <= high <= gap_ms - STARTS_MS:
+        raise ValueError(f"hide_ms must start no earlier than {-STARTS_MS:g} ms (where a pulse's waveform starts) and "
+                         f"end no later than {gap_ms - STARTS_MS:.2f} ms (where the next pulse's starts), not "
+                         f"{hide_ms!r}")
+
+
+def _turn_delay_ms(clock: dict, traces: dict, name: str, lead: str, pulses: int, delay: float,
+                   singles: tuple) -> float:
+    """
+    Where the second voice's pulse sits in a cycle of a burst that takes turns, on the clock of the first voice's
+    pulse: the programmed delay, moved by (the clock of an even pulse - the clock of an odd pulse). Each voice's
+    pulses are lined up on that voice's single (preprocess_dbs trim_reference), so every cycle has the same answer
+    singles: (the first voice's single, the second voice's). Where the table has no pulse of one voice, that
+    voice's single stands in for it (it has the same clock), so a cycle sits where it does on the whole page
+    Raises ValueError for a clock that is missing, or pulses of one voice lined up on more than one clock
+    """
+    odd = [(name, k, lead) for k in range(1, pulses + 1, 2) if (name, k, lead) in traces]
+    even = [(name, k, lead) for k in range(2, pulses + 1, 2) if (name, k, lead) in traces]
+    odd, even = odd or [(singles[0], None, lead)], even or [(singles[1], None, lead)]
+    shifts = ({round(_clock_shift_ms(clock, key, odd[0]), 9) for key in even}
+              | {round(_clock_shift_ms(clock, even[0], key), 9) for key in odd})
+    if len(shifts) > 1:
+        raise ValueError(f"clocks has the pulses of one voice of {name} on {lead} lined up on more than one sample: "
+                         f"a cycle can't be put together")
+    return delay + shifts.pop()
+
+
+def crosstalk_burst_lf_page(data, pair: str, clocks, *, tail_ms: float = TAIL_MS, hide_ms=HIDE_MS,
+                            spread: float = SPREAD, title=None) -> Figure:
+    """
+    One channel's low-frequency bursts (43 Hz) for one patient, pulse by pulse: per recording lead a row of stacked
+    panels with a strip under each, and a column per variant (lead 1 fires, lead 2 fires, taking turns with lead 1
+    first, taking turns with lead 2 first, both together)
+    Input: data: rows of crosstalk.crosstalk_waveforms for one block of one patient, with the singles and the
+        burstlf conditions in it (other conditions and channels are passed over); pair: the channel, as pair_name
+        has it ("c6-c5"); clocks: crosstalk.crosstalk_clocks of the same block, read only where the table holds a
+        burst that takes turns; tail_ms: how long the strip follows the last pulse; hide_ms: the span hidden around
+        each pulse; spread: the step between stacked rows, in typical sizes; title: the page's title
+    Returns: the Figure. In a stacked panel each row is one cycle of the burst, the first on top, against the time
+        in the cycle:
+        - one voice (or both together): the cycle is one pulse, drawn until the next pulse's waveform starts
+          (STARTS_MS before the next pulse, one period after this one)
+        - taking turns: the cycle is one pulse of each voice. The first voice's pulse is at 0, drawn until the
+          other's waveform starts. The other voice's is at the programmed delay (crosstalk.BURST_DELAYS_MS), moved
+          onto the first voice's clock (crosstalk_clocks), drawn until the next cycle's waveform starts, one
+          period after this cycle's. So a row shows each moment of its cycle once
+        - gray behind each pulse is the single of the voice that fired it, alone, put on that pulse, from the end
+          of its own hidden span
+        A lead's stacked panels share one step (spread times typical_size of what they show in blue) and the last
+        has a scale bar. A trace is cut only where it is more than two rows from its own zero line (draw_stack),
+        and the small print says how many were
+        The strip under a panel is what follows the burst: the last pulse's whole waveform up to tail_ms, in mV,
+        with the single of that pulse's voice in gray. A lead's strips share their y limits (15% over the largest
+        size shown in blue). Gray sets no limit: a single larger than that runs off its strip
+    Nothing is added, subtracted or scaled. A pulse the table doesn't have leaves its place empty. A panel with no
+    pulse of its burst, and a strip with no last pulse, say "no waveform"
+    Raises ValueError, with no figure left open, for no rows, a column missing, more than one block in the table, a
+        pair the table doesn't hold, no burstlf pulse in the table, a pulse number that isn't one of its burst's,
+        two traces under one name, a spread that isn't a number above zero, a hidden span that starts before a
+        waveform does or runs into the next pulse's (_joined_hide), or a clock missing where the leads take turns
+    """
+    if not _above_zero(spread):
+        raise ValueError(f"spread must be a number above zero, not {spread!r}")
+    study, block, targets, data, traces, leads = _burst_setup(data, pair, "lf")
+    period, delay, count = crosstalk.BURST_PERIODS_MS["lf"], crosstalk.BURST_DELAYS_MS["lf"], crosstalk.BURST_PULSES
+    _joined_hide(hide_ms, period)
+    xlim, tail_xlim = (-STARTS_MS, period - 1.5), (-STARTS_MS, tail_ms)
+    clock, columns, tails, steps, limits = None, {}, {}, {}, {}
+    for lead in leads:
+        for variant in (1, 2, 3, 4, 5):
+            name, turns = f"burstlf_{variant}", variant in (3, 4)
+            first, second = (SINGLE_OF_VOICE[voice] for voice in _voices(variant))
+            other = delay if turns else None
+            if turns and any((name, k, lead) in traces for k in range(1, 2 * count + 1)):
+                clock = _block_clocks(clocks, study, block, pair) if clock is None else clock
+                other = _turn_delay_ms(clock, traces, name, lead, 2 * count, delay, (first, second))
+                _joined_hide(hide_ms, min(other, period - other))
+            rows = []
+            for k in range(1, count + 1):
+                #(the pulse, where it sits in the cycle, its voice's single, where the next waveform starts on this
+                #pulse's own clock). The first voice fires again one period after its last pulse, so the second
+                #voice's pulse runs until STARTS_MS before that: the clock move comes back out of what is left
+                parts = ([(2 * k - 1, 0.0, first, other - STARTS_MS),
+                          (2 * k, other, second, period - other - STARTS_MS)]
+                         if turns else [(k, 0.0, first, period - STARTS_MS)])
+                row = {"label": str(k), "lines": [], "behind": []}
+                for pulse, at, single, end in parts:
+                    if (name, pulse, lead) not in traces:
+                        continue
+                    t, v = traces[name, pulse, lead]
+                    keep = t <= end
+                    row["lines"].append((t[keep] + at, hide_pulses(t, v, (0.0,), hide_ms)[keep]))
+                    if (single, None, lead) in traces:
+                        ts, vs = traces[single, None, lead]
+                        shown = (ts > hide_ms[1]) & (ts <= end)
+                        row["behind"].append((ts[shown] + at, vs[shown]))
+                rows.append(row)
+            columns[lead, variant] = (rows, (0.0, other) if turns else (0.0,))
+            tails[lead, variant] = (traces.get((name, 2 * count if turns else count, lead)),
+                                    traces.get((second, None, lead)))
+        lines = [line for variant in (1, 2, 3, 4, 5) for row in columns[lead, variant][0] for line in row["lines"]]
+        steps[lead] = spread * typical_size(lines, xlim)
+        if not (np.isfinite(steps[lead]) and steps[lead] > 0):
+            raise ValueError(f"{lead} has no burst pulse of {pair} that isn't flat inside {xlim[0]:g} to "
+                             f"{xlim[1]:g} ms to size the stack from")
+        after = [(t, hide_pulses(t, v, (0.0,), hide_ms)) for t, v in
+                 (tails[lead, variant][0] for variant in (1, 2, 3, 4, 5) if tails[lead, variant][0] is not None)]
+        largest = typical_size(after, tail_xlim, percent=100.0)
+        limits[lead] = 1.15 * largest if np.isfinite(largest) and largest > 0 else 1.0
+    titles = _burst_titles(targets)
+    fig = _new_figure(17, 6.5 * len(leads), PAGE_STYLE["figure.dpi"], PAGE_STYLE["figure.facecolor"])
+    try:
+        with matplotlib.rc_context(PAGE_STYLE):
+            grid = fig.add_gridspec(2 * len(leads), 5, height_ratios=[4, 1.2] * len(leads))
+            drawn = []
+            for r, lead in enumerate(leads):
+                words = _lead_words(lead, targets)
+                for k, variant in enumerate((1, 2, 3, 4, 5)):
+                    rows, pulses = columns[lead, variant]
+                    ax = fig.add_subplot(grid[2 * r, k])
+                    drawn.append(draw_stack(ax, rows, steps[lead], xlim=xlim, pulses_ms=pulses, hide_ms=hide_ms))
+                    if not any(row["lines"] for row in rows):
+                        ax.text(0.5, 0.5, "no waveform", transform=ax.transAxes, ha="center", va="center",
+                                color=MARK_COLOR)
+                    ax.tick_params(labelleft=(k == 0))
+                    ax.set_xlabel("time in the cycle (ms)", fontsize=8)
+                    if r == 0:
+                        ax.set_title(titles[variant])
+                    if k == 0:
+                        ax.set_ylabel(f"recorded on {'' if words.startswith('lead ') else 'the '}{words}\n"
+                                      f"cycle of the burst")
+                    if k == 4:
+                        _scale_bar(ax, steps[lead], spread, xlim)
+                    strip = fig.add_subplot(grid[2 * r + 1, k])
+                    strip.axvspan(*hide_ms, color=BAND_COLOR, zorder=0, linewidth=0, gid="hidden")
+                    strip.axhline(0, color=GRID_COLOR, linewidth=0.8, zorder=1, gid="zero")
+                    last, single = tails[lead, variant]
+                    if last is None: #no last pulse: its single alone would read as what followed the burst
+                        strip.text(0.5, 0.5, "no waveform", transform=strip.transAxes, ha="center", va="center",
+                                   color=MARK_COLOR)
+                    else:
+                        if single is not None:
+                            ts, vs = single
+                            shown = (ts > hide_ms[1]) & (ts <= tail_ms)
+                            strip.plot(ts[shown], vs[shown], color=BEHIND_COLOR, linewidth=1.1, zorder=2,
+                                       gid="behind")
+                        t, v = last
+                        keep = t <= tail_ms
+                        strip.plot(t[keep], hide_pulses(t, v, (0.0,), hide_ms)[keep], color=DATA_COLOR,
+                                   linewidth=1.5, zorder=3, gid="trace")
+                    strip.set_xlim(tail_xlim)
+                    strip.set_ylim(-limits[lead], limits[lead])
+                    strip.set_xlabel("time after the last pulse (ms)", fontsize=8)
+                    strip.tick_params(labelleft=(k == 0))
+                    if k == 0:
+                        strip.set_ylabel("after the\nburst (mV)")
+            rate = f"{1000 / period:.0f} Hz"
+            _finish_page(fig, title if title is not None
+                         else f"{study} {block}: low-frequency bursts ({rate}), channel {_short_pair(pair)}",
+                         [_small_print(study, data, hide_ms),
+                          "Each row is one cycle of the burst." + _single_ends(traces, leads, tail_ms)
+                          + _cut_note(drawn)],
+                         ("the burst, pulse by pulse", "the single pulse of the same voice, alone"))
+            fig.draw_without_rendering()
+    except Exception:
+        plt.close(fig)
+        raise
+    return fig
+
+
+def crosstalk_burst_hf_page(data, pair: str, *, tail_ms: float = TAIL_MS, hide_ms=HIDE_MS, title=None) -> Figure:
+    """
+    One channel's high-frequency bursts (130 Hz) for one patient, the pulses joined in the order they were given
+    and followed after the last: a row of panels per recording lead and a column per variant (lead 1 fires, lead 2
+    fires, taking turns with lead 1 first, taking turns with lead 2 first, both together)
+    Input: data: rows of crosstalk.crosstalk_waveforms for one block of one patient, with the singles and the
+        bursthf conditions in it (other conditions and channels are passed over); pair: the channel, as pair_name
+        has it ("c6-c5"); tail_ms: how long to follow the last pulse; hide_ms: the span hidden around each pulse;
+        title: the page's title
+    Returns: the Figure. Time 0 is the last pulse of the burst. In a panel:
+        - one voice (or both together): pulse k of 10 is put (k - 10) periods before 0 (crosstalk.BURST_PERIODS_MS)
+          and drawn until the next pulse's waveform starts, the last one up to tail_ms. Each pulse was averaged on
+          its own, so small steps can appear where two meet
+        - taking turns: only the last of the 20 pulses is drawn, from time 0 on. The block files hold no other (the
+          time to the other voice's pulse is too short for preprocess_dbs to baseline an average). The 2 ms stored
+          before the last pulse are left out: they begin inside the hidden span of the pulse before, which isn't
+          drawn, and end inside this pulse's own. With the default hide_ms, 0.35 ms between the two (1.35 to 1 ms
+          before the last pulse) could be shown and is left out with them
+        - gray is the single of the voice that fired last, alone, at time 0, from the end of its own hidden span
+        - marks along the top are the pulses, at their programmed times before the last (a voice's pulses one
+          period apart, the second voice crosstalk.BURST_DELAYS_MS after the first): dark where the pulse is
+          drawn, gray where it isn't, and the panel says why. A mark of the other voice is not moved onto the last
+          pulse's clock (its artifact sits up to a few samples from it)
+        A lead's panels share their y limits: 30% over the 99.5th percentile of what they show in blue
+        (typical_size), so a swing at a join can run off the panel. Gray sets no limit, and can run off it too
+    Nothing is added, subtracted or scaled, and no waveform has to be moved onto another's clock: everything in a
+        panel that is laid over something else was lined up on the same voice's single
+    A panel with no pulse to draw says "no waveform"
+    Raises ValueError, with no figure left open, for no rows, a column missing, more than one block in the table, a
+        pair the table doesn't hold, no bursthf pulse this page draws in the table (where the leads take turns
+        that is the last), a pulse number that isn't one of its burst's, a hidden span that starts before a
+        waveform does or runs into the next pulse's (_joined_hide), or two traces under one name
+    """
+    study, block, targets, data, traces, leads = _burst_setup(data, pair, "hf")
+    period, delay, count = crosstalk.BURST_PERIODS_MS["hf"], crosstalk.BURST_DELAYS_MS["hf"], crosstalk.BURST_PULSES
+    _joined_hide(hide_ms, period)
+    #from 2 ms before the first pulse of a burst that takes turns (9 periods and a delay before the last), out to a
+    #whole ms
+    xlim = (-(float(np.ceil((count - 1) * period + delay)) + STARTS_MS), tail_ms)
+    panels, limits = {}, {}
+    for lead in leads:
+        for variant in (1, 2, 3, 4, 5):
+            name, turns = f"bursthf_{variant}", variant in (3, 4)
+            #pulse 1 first, the last at 0. Taking turns, an even pulse is the second voice's, whole periods before
+            #the last, and an odd one is the first voice's, the delay before the even pulse of its cycle
+            times = ([((n + 1) // 2 - count) * period - (delay if n % 2 else 0.0) for n in range(1, 2 * count + 1)]
+                     if turns else [(k - count) * period for k in range(1, count + 1)])
+            blue, there, absent = [], [], []
+            for number, at in enumerate(times, start=1):
+                last = number == len(times)
+                if (name, number, lead) not in traces or (turns and not last):
+                    absent.append(at)
+                    continue
+                t, v = traces[name, number, lead]
+                keep = (t <= (tail_ms if last else period - STARTS_MS)) & ((t > 0) if turns else True)
+                blue.append((t[keep] + at, hide_pulses(t, v, (0.0,), hide_ms)[keep]))
+                there.append(at)
+            if not blue: #nothing of this burst to draw: marks and a single alone would read as a burst with no answer
+                panels[lead, variant] = ([], None, [], [], None)
+                continue
+            stored = [number for number in range(1, len(times)) if (name, number, lead) in traces]
+            note = ("" if not absent else "earlier pulses are not in the block file" if turns and not stored
+                    else "earlier pulses are not drawn" if turns else "a gray mark: that pulse has no waveform here")
+            gray = None
+            second = SINGLE_OF_VOICE[_voices(variant)[1]]
+            if (second, None, lead) in traces:
+                ts, vs = traces[second, None, lead]
+                shown = (ts > hide_ms[1]) & (ts <= tail_ms)
+                gray = (ts[shown], vs[shown])
+            panels[lead, variant] = (blue, gray, there, absent, note)
+        size = typical_size([line for variant in (1, 2, 3, 4, 5) for line in panels[lead, variant][0]], xlim,
+                            percent=99.5)
+        limits[lead] = 1.3 * size if np.isfinite(size) and size > 0 else 1.0
+    if not any(panel[0] for panel in panels.values()):
+        raise ValueError(f"the table holds no pulse of a bursthf_v condition that this page draws for {pair} (where "
+                         f"the leads take turns that is the last pulse, {2 * count}, only)")
+    titles = _burst_titles(targets)
+    fig = _new_figure(17, 3.75 * len(leads), PAGE_STYLE["figure.dpi"], PAGE_STYLE["figure.facecolor"])
+    try:
+        with matplotlib.rc_context(PAGE_STYLE):
+            axes = fig.subplots(len(leads), 5, sharex=True, squeeze=False)
+            for r, lead in enumerate(leads):
+                limit = limits[lead]
+                for k, variant in enumerate((1, 2, 3, 4, 5)):
+                    blue, gray, there, absent, note = panels[lead, variant]
+                    ax = axes[r, k]
+                    for at in there:
+                        ax.axvspan(at + hide_ms[0], at + hide_ms[1], color=BAND_COLOR, zorder=0, linewidth=0,
+                                   gid="hidden")
+                    ax.axhline(0, color=GRID_COLOR, linewidth=0.8, zorder=1, gid="zero")
+                    if gray is not None:
+                        ax.plot(*gray, color=BEHIND_COLOR, linewidth=1.1, zorder=2, gid="behind")
+                    for t, v in blue:
+                        ax.plot(t, v, color=DATA_COLOR, linewidth=1.5, zorder=3, gid="trace")
+                    for times, color, gid in ((absent, BEHIND_COLOR, "absent"), (there, INK_COLOR, "pulse")):
+                        ax.plot(times, [0.92 * limit] * len(times), linestyle="none", marker="|", color=color,
+                                markersize=6, gid=gid)
+                    if note is None:
+                        ax.text(0.5, 0.5, "no waveform", transform=ax.transAxes, ha="center", va="center",
+                                color=MARK_COLOR)
+                    elif note:
+                        ax.text(xlim[0] + 2, -0.94 * limit, note, fontsize=7.5, color=MARK_COLOR, va="bottom",
+                                gid="absent")
+                    ax.set_xlim(xlim)
+                    ax.set_ylim(-limit, limit)
+                    ax.tick_params(labelleft=(k == 0))
+                    if r == 0:
+                        ax.set_title(titles[variant])
+                    if r == len(leads) - 1:
+                        ax.set_xlabel("time after the last pulse (ms)")
+                words = _lead_words(lead, targets)
+                axes[r, 0].set_ylabel(f"recorded on {'' if words.startswith('lead ') else 'the '}{words} (mV)")
+            rate = f"{1000 / period:.0f} Hz"
+            _finish_page(fig, title if title is not None
+                         else f"{study} {block}: high-frequency bursts ({rate}), channel {_short_pair(pair)}",
+                         [_small_print(study, data, hide_ms),
+                          "Marks along the top are the pulses. Pulses are joined in the order delivered, so steps can "
+                          "appear at the joins." + _single_ends(traces, leads, tail_ms)],
+                         ("the burst and what follows it", "the single pulse alone, at the last pulse"))
             fig.draw_without_rendering()
     except Exception:
         plt.close(fig)

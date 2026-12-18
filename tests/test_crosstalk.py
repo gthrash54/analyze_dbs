@@ -250,6 +250,8 @@ def test_pair_gaps_are_the_protocols():
     #the plots mark a pair's second pulse from this table: it has to be the one the blocks were labelled with
     assert crosstalk.PAIR_GAPS_MS == pp_crosstalk.PAIR_GAPS_MS
     assert crosstalk.BURST_PULSES == pp_crosstalk.BURST_PULSES
+    assert crosstalk.BURST_PERIODS_MS == pp_crosstalk.BURST_PERIODS_MS == {"hf": 7.69, "lf": 23.07}
+    assert crosstalk.BURST_DELAYS_MS == pp_crosstalk.BURST_DELAYS_MS == {"hf": 3.85, "lf": 11.54}
     assert crosstalk.pair_gap_ms("pp17_3") == 4.81 and crosstalk.pair_gap_ms("pp23_1") == 15.38
     assert crosstalk.pair_gap_ms("single_1") is None and crosstalk.pair_gap_ms("bursthf_3") is None
     for wrong in ("pp50_1", "pp01_1", "ppx_1"): #a name the protocol doesn't have, however close

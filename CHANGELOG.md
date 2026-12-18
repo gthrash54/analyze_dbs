@@ -33,6 +33,11 @@ Figures (2026-12-17):
   the second pulse. Nothing is subtracted. A stacked trace is cut only where it is more than two rows from its own
   zero line, and the page says how many were. `plots.draw_stack`, `plots.hide_pulses` and `plots.typical_size`
   are the pieces
+- `plots.crosstalk_burst_lf_page(data, pair, clocks)` and `plots.crosstalk_burst_hf_page(data, pair)`: the two
+  burst pages of the same atlas. A 43 Hz burst is stacked cycle by cycle (one pulse, or one of each voice where the
+  leads take turns) with a strip for what follows the last pulse. A 130 Hz burst is its pulses joined in the order
+  given, time 0 at the last. Gray is the single of the voice that fired, alone. `crosstalk.BURST_PERIODS_MS` and
+  `BURST_DELAYS_MS`, as preprocess_dbs has them. Every page now refuses a table with a second block anywhere in it
 - `crosstalk.crosstalk_clocks(paths)`: where each waveform was lined up (the block file's peaks, which count from
   the start of the window the artifact is looked for in, so only differences mean anything). Each channel has its
   own clock, so a single of one voice laid over a waveform that starts with the other has to be moved by the
