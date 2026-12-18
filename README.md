@@ -131,6 +131,37 @@ panel. A column's title says who fires, a pair's gap, a burst's pulse, and how m
 - Names are checked. A condition that isn't one of the protocol's is refused, not given a title.
 - Nothing is changed for the figure: no baseline is subtracted, nothing is filtered, and the artifact stays in.
 
+One patient's waveforms, one channel at a time (the look of the crosstalk atlas):
+
+```python
+path = Path("out/uh3012/stage1/crosstalk.h5")
+waves = crosstalk.crosstalk_waveforms([path])   # every condition of one block: 1.8 million rows
+clocks = crosstalk.crosstalk_clocks([path])     # the sample each waveform was lined up on
+fig = plots.crosstalk_singles_page(waves)
+fig = plots.crosstalk_pairs_page(waves, "c6-c5", clocks)
+fig.savefig("uh3012_pairs_6-5.png", dpi=130)
+```
+
+`crosstalk_singles_page` has a row per channel and a column per single. `crosstalk_pairs_page` is one channel: a
+row of panels per recording lead, a column per variant (who fires first, who second), and in each panel the gaps
+stacked from shortest to longest under the single pulse.
+
+- Each trace is hidden from 1 ms before a pulse to 2.5 ms after it (`plots.hide_pulses`). The artifact is hidden,
+  not removed, and nothing else is done to the data.
+- On a pairs page blue is the pair and gray is the second voice's single pulse, alone, moved to where the second
+  pulse lands. Nothing is subtracted. After the second pulse, blue still carries the tail of the first response.
+- Each channel has its own clock. A waveform's time 0 is that channel's artifact peak in the single of the voice
+  that fires first, so waveforms that start with different voices can sit a few samples apart in one channel (up
+  to 0.2 ms on her ERNA pairs of the 8 standard blocks). `crosstalk.crosstalk_clocks` gives where each waveform was
+  lined up, and the pairs page uses it to put the gray single and the tick on the second pulse. Only the
+  difference between two clocks of one channel means anything.
+- Stacked traces share one step per recording lead, 2.2 times the typical size of what the lead's five panels show
+  in blue (`plots.typical_size`), with a scale bar. A trace may run into the rows next to it. It is cut only where
+  it is more than two rows from its own zero line, and the small print then says how many traces were cut.
+  `plots.draw_stack` draws one such panel from any rows.
+- Other conditions and channels in the table are passed over. A waveform the block doesn't have leaves its place
+  empty.
+
 Measures across patients:
 
 ```python

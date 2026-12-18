@@ -255,3 +255,63 @@ def test_pair_gaps_are_the_protocols():
     for wrong in ("pp50_1", "pp01_1", "ppx_1"): #a name the protocol doesn't have, however close
         with pytest.raises(ValueError, match=wrong):
             crosstalk.pair_gap_ms(wrong)
+
+
+def test_clocks_are_the_peaks_each_waveform_was_trimmed_on(tables, monkeypatch):
+    import numpy as np
+    t, folder = tables
+    paths = sorted((folder / "out").glob("*.h5"))
+    clocks = crosstalk.crosstalk_clocks(paths)
+    assert list(clocks.columns) == crosstalk.CLOCK_COLUMNS
+    #one row per waveform: the same waveforms as the measure table
+    volts = t["measures"][t["measures"]["units"] == "V"]
+    assert len(clocks) == len(volts)
+    def names(table): #(condition, pulse or 0, channel) of every row
+        return sorted(zip(table["condition"], pd.to_numeric(table["pulse"]).fillna(0).astype(int), table["channel"]))
+
+    assert names(clocks) == names(volts) and len(set(names(clocks))) == len(clocks)
+    #a waveform's clock is the block file's peaks value for its channel, rounded to a sample
+    block = block_file.read_block(paths[0])
+    conditions = block["segments"]["crosstalk"]["outputs"]["dbs_bipolar"]["not_deartifacted"]["conditions"]
+    by_name = {(r.condition, r.pulse if r.pulse == r.pulse else None, r.channel): r for r in clocks.itertuples()}
+    for name, c in conditions.items():
+        condition, pulse = crosstalk.split_condition(name)
+        for channel, peak in zip(c["channels"], c["peaks"]):
+            if (condition, pulse, channel) in by_name:
+                row = by_name[condition, pulse, channel]
+                assert row.clock_sample == np.round(peak) and row.fs == c["fs"]
+                #and that is its trim reference single's: the single of the voice that fires first
+                single = conditions[pp_crosstalk.trim_reference(name)]
+                assert row.clock_sample == np.round(single["peaks"][single["channels"].index(channel)])
+    some = crosstalk.crosstalk_clocks(paths, conditions=["pp17_3"], channels=["lead2_c7-lead2_c6"])
+    assert list(some["condition"]) == ["pp17_3"] and list(some["channel"]) == ["lead2_c7-lead2_c6"]
+    #worked by hand: peaks 35.53 and 38.4 are samples 36 and 38. A channel left out (all NaN) is not a row, and a
+    #block with no peaks has no clock
+    times = np.arange(-2, 40, 1000 / 24414.0625) / 1000
+    good = np.sin(2 * np.pi * 250 * times) * 1e-4
+    single = {"times": times, "fs": 24414.0625, "nave": 15, "peaks": np.array([35.53, 38.4, 40.0]),
+              "channels": ["lead1_c6-lead1_c5", "lead2_c7-lead2_c6", "lead1_c7-lead1_c6"],
+              "data": np.vstack([good, good, np.full_like(good, np.nan)])}
+    made = {"block": {"study_id": "synthetic", "block": "crosstalk", "target1": "STN", "target2": "GPi"},
+            "provenance": {"profile": "crosstalk", "settings": {"max_peaks": 8}}, "status": "done",
+            "segments": {"crosstalk": {"outputs": {"dbs_bipolar": {"not_deartifacted": {
+                "status": "ok", "conditions": {"single_1": single}}}}}}}
+    monkeypatch.setattr(crosstalk, "read_block", lambda path: made)
+    by_hand = crosstalk.crosstalk_clocks(["x.h5"])
+    assert by_hand.to_dict("list") == {
+        "study_id": ["synthetic"] * 2, "block": ["crosstalk"] * 2, "condition": ["single_1"] * 2,
+        "pulse": [None, None], "channel": ["lead1_c6-lead1_c5", "lead2_c7-lead2_c6"], "lead": ["lead1", "lead2"],
+        "clock_sample": [36.0, 38.0], "fs": [24414.0625] * 2}
+    #peaks that aren't one per channel can't be told apart: no channel has a clock, and no waveform is lost. The
+    #same for a block built without them (a file always has them: read_block needs the dataset)
+    waveforms = crosstalk.crosstalk_waveforms(["x.h5"])
+    for peaks in (np.array([35.53, 38.4]), None):
+        if peaks is None:
+            del single["peaks"]
+        else:
+            single["peaks"] = peaks
+        unknown = crosstalk.crosstalk_clocks(["x.h5"])
+        assert list(unknown["channel"]) == ["lead1_c6-lead1_c5", "lead2_c7-lead2_c6"]
+        assert unknown["clock_sample"].isna().all()
+        pd.testing.assert_frame_equal(crosstalk.crosstalk_waveforms(["x.h5"]), waveforms)
+        assert len(crosstalk.crosstalk_measures(["x.h5"])["measures"]) == 2

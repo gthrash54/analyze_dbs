@@ -8,6 +8,10 @@ How the module is laid out:
 - a figure function (crosstalk_grid, crosstalk_measure_grid) takes a table already cut down to what the figure
   shows, lays the panels out and returns the Figure. It reads no file and saves none: the caller picks the rows
   and saves the figure
+- a page function (crosstalk_singles_page, crosstalk_pairs_page) is a figure function in the look Garrett approved
+  for one patient's crosstalk waveforms: one channel at a time, columns for who fired, rows for the lead that
+  recorded, each trace hidden around its pulses (hide_pulses), pairs stacked by gap (draw_stack) with the single
+  pulse behind in gray. It draws under PAGE_STYLE
 - STYLE is the one place the look is set. A figure function draws under it and leaves the caller's settings alone
 
 The data are the waveform tables (crosstalk.crosstalk_waveforms, merge.increment_waveforms,
@@ -35,6 +39,7 @@ fig = plots.crosstalk_grid(...): a bare call on the last line of a cell shows th
 fig.savefig("name.png") or "name.pdf". In a script that makes many figures, close each one after saving it
 (matplotlib.pyplot.close(fig)), or they all stay in memory.
 """
+import numbers
 import re
 
 import matplotlib
@@ -67,6 +72,23 @@ RESPONSE_MS = (3.0, 20.0) #the measure window after a pulse (erna.filtered_erna_
 #artifact leaves the baseline 0.7 to 0.8 ms before its peak (0.5 mV by 0.5 ms before)
 LEAD_IN_MS = 1.0
 PAD = 0.10 #room left over the largest response
+#the stacked crosstalk pages (crosstalk_singles_page, crosstalk_pairs_page): the look Garrett approved on 2026-12-17
+#in his crosstalk atlas notebook. One color for the data, gray for the single pulse it is compared with
+PAGE_STYLE = {"font.size": 9, "axes.edgecolor": "#e6e6e6", "axes.labelcolor": "#666666", "xtick.color": "#666666",
+              "ytick.color": "#666666", "axes.titlecolor": "#191919", "axes.titlesize": 10, "axes.spines.top": False,
+              "axes.spines.right": False, "figure.facecolor": "white", "axes.facecolor": "white", "figure.dpi": 80}
+INK_COLOR = "#191919" #a page's title and its scale bar
+DATA_COLOR = "#257de0" #the waveform a page is about
+BEHIND_COLOR = "#a0a0a0" #the waveform drawn behind it to compare with: a single pulse, alone
+GRID_COLOR = "#e6e6e6" #a page's zero lines
+BAND_COLOR = "#f3f3f3" #the span where every trace of a panel is hidden
+#on a page a trace is hidden from 1 ms before each pulse to 2.5 ms after it: the artifact is visible from about 0.6 ms
+#before its peak, and her figures start 2.5 ms after it
+HIDE_MS = (-1.0, 2.5)
+SPREAD = 2.2 #the step between stacked traces, in typical sizes (typical_size)
+STACK_REACH = 2.0 #a stacked trace is cut where it is further than this many steps from its own zero line
+PAGE_PAD = 0.25 #room left over the largest response in a panel of a page
+SINGLE_OF_VOICE = {"A": "single_1", "B": "single_2", "AB": "single_5"} #the single pulse of each voice
 PATIENT_COLOR = "#9a9a9a" #a patient's line where patients aren't told apart by color
 MEAN_COLOR = "#191919" #the mean of the patients: the darkest and widest line, on top
 TARGET_NAMES = {"stn": "STN", "gpi": "GPi", "gpe": "GPe", "vim": "VIM"}
@@ -226,14 +248,16 @@ def draw_waveforms(ax, data, by="channel", *, order=None, colors=None, labels=No
     return lines
 
 
-def _new_figure(width: float, height: float) -> Figure:
+def _new_figure(width: float, height: float, dpi=None, facecolor=None) -> Figure:
     """
-    A new pyplot figure of that size in inches, laid out by matplotlib's constrained layout
+    A new pyplot figure of that size in inches (dpi: STYLE's unless given; facecolor: the caller's own unless
+    given), laid out by matplotlib's constrained layout
     Made before STYLE goes on, not under it. The first figure of a session loads pyplot's backend, and in a notebook
     that turns interactive mode on, which is itself a setting: one changed inside rc_context is undone when it ends,
     and later figures would then neither show nor be closed at the end of their cell
     """
-    return plt.figure(figsize=(width, height), dpi=STYLE["figure.dpi"], layout="constrained")
+    return plt.figure(figsize=(width, height), dpi=STYLE["figure.dpi"] if dpi is None else dpi,
+                      facecolor=facecolor, layout="constrained")
 
 
 def _variant(condition: str) -> int:
@@ -770,6 +794,456 @@ def crosstalk_measure_grid(data, value: str = "rms", conditions=None, *, ylabel=
             handles.append(Line2D([], [], color=MEAN_COLOR, marker="o", markersize=5.5, linewidth=2.2,
                                   label="mean of the patients\nwith a value there"))
             fig.legend(handles=handles, loc="outside right upper")
+            fig.draw_without_rendering()
+    except Exception:
+        plt.close(fig)
+        raise
+    return fig
+
+
+#the stacked crosstalk pages
+
+
+def hide_pulses(times_ms, values, pulses_ms=(0.0,), hide_ms=HIDE_MS) -> np.ndarray:
+    """
+    A trace's values with the samples around each pulse hidden (NaN), so its line has a gap where the artifact is
+    Input: times_ms, values: one trace; pulses_ms: the time of every pulse in it; hide_ms: (before, after), a sample
+        is hidden when it is from pulse + before to pulse + after, both ends in
+    Returns: a new float array. The values given are left as they are
+    """
+    t = np.asarray(times_ms, float)
+    v = np.array(values, float)
+    for p in pulses_ms:
+        v[(t >= p + hide_ms[0]) & (t <= p + hide_ms[1])] = np.nan
+    return v
+
+
+def typical_size(lines, xlim, percent: float = 98.0) -> float:
+    """
+    The size most of what a panel will show stays under: the percent-th percentile of |value| over the samples of
+    every line that fall inside xlim (both ends in). Hidden samples (NaN) don't count. NaN when nothing is left
+    Input: lines: [(times, values)]; xlim: (low, high) in ms
+    It sets the step of a stack (draw_stack) from the bulk of the traces, so one large swing doesn't flatten the rest
+    """
+    kept = []
+    for t, v in lines:
+        t, v = np.asarray(t, float), np.asarray(v, float)
+        kept.append(v[(t >= xlim[0]) & (t <= xlim[1])])
+    values = np.concatenate(kept) if kept else np.array([])
+    values = values[np.isfinite(values)]
+    return float(np.percentile(np.abs(values), percent)) if len(values) else float("nan")
+
+
+def draw_stack(ax, rows, step: float, *, xlim, pulses_ms=(0.0,), hide_ms=HIDE_MS) -> list:
+    """
+    One panel of stacked traces, the first row on top: each row has its own zero line, one step under the row above
+    Input: ax: the axes to draw on; rows: one dict per row, top to bottom: "label" (its name on the y axis), "lines"
+        ([(times, values)], drawn in DATA_COLOR) and, if wanted, "behind" ([(times, values)], drawn in gray under
+        them) and "marks" ([times], a pulse only that row has: a short tick across the row's zero line, and a pale
+        band over hide_ms one row high); step: the distance between two rows' zero lines, in the values' units;
+        xlim: the time window; pulses_ms: the pulses every row shares, each a pale band over hide_ms down the whole
+        panel (a band only says where: hide the samples with hide_pulses before the call)
+    Returns: one dict per row: {"lines": [...], "behind": [...], "marks": [...], "bands": [...], "cut": n}, what was
+        drawn, and how many of the row's "lines" were cut inside xlim
+    A trace may run into the rows next to it. It is cut only where it goes further than two steps from its own zero
+    line, so one large swing can't cover the whole stack. The y axis has no scale: its ticks are the rows' labels
+    (give the panel a scale bar)
+    Raises ValueError for no rows or a step that isn't a number above zero
+    """
+    rows = list(rows)
+    if not rows:
+        raise ValueError("no rows to draw")
+    if not _above_zero(step):
+        raise ValueError(f"the step between rows must be a number above zero, not {step!r}")
+    for p in pulses_ms:
+        ax.axvspan(p + hide_ms[0], p + hide_ms[1], color=BAND_COLOR, zorder=0, linewidth=0, gid="hidden")
+    drawn = []
+    for r, row in enumerate(rows):
+        zero = -r * step
+        ax.axhline(zero, color=GRID_COLOR, linewidth=0.8, zorder=1, gid="zero")
+        made = {"lines": [], "behind": [], "marks": [], "bands": [], "cut": 0}
+        for key, color, width, z in (("behind", BEHIND_COLOR, 1.1, 2), ("lines", DATA_COLOR, 1.5, 3)):
+            for t, v in row.get(key, []):
+                t, v = np.asarray(t, float), np.asarray(v, float)
+                with np.errstate(invalid="ignore"):
+                    far = np.abs(v) > STACK_REACH * step
+                if key == "lines":
+                    made["cut"] += int(np.any(far & (t >= xlim[0]) & (t <= xlim[1])))
+                made[key] += ax.plot(t, np.where(far, np.nan, v) + zero, color=color, linewidth=width, zorder=z,
+                                     gid="trace" if key == "lines" else "behind")
+        for x in row.get("marks", []):
+            made["bands"].append(ax.fill_between([x + hide_ms[0], x + hide_ms[1]], zero - 0.5 * step,
+                                                 zero + 0.5 * step, color=BAND_COLOR, linewidth=0, zorder=0,
+                                                 gid="hidden row"))
+            made["marks"] += ax.plot([x, x], [zero - 0.38 * step, zero + 0.38 * step], color=MARK_COLOR,
+                                     linewidth=0.9, zorder=2, gid="pulse")
+        drawn.append(made)
+    ax.set_xlim(xlim)
+    ax.set_ylim(-(len(rows) - 1) * step - 1.5 * step, 1.3 * step)
+    ax.set_yticks([-r * step for r in range(len(rows))], [str(row["label"]) for row in rows])
+    ax.tick_params(axis="y", length=0)
+    ax.spines["left"].set_visible(False)
+    return drawn
+
+
+def _above_zero(x) -> bool:
+    #a plain number above zero (not None, text, a bool, NaN or infinity)
+    return isinstance(x, numbers.Real) and not isinstance(x, bool) and bool(np.isfinite(x)) and x > 0
+
+
+def _round_size(x: float) -> float:
+    #the largest round number (1, 2 or 5 times a power of ten) that isn't above x, for a scale bar. A size a
+    #rounding error under a round number is that number
+    x = x * (1 + 1e-9)
+    exponent = np.floor(np.log10(x))
+    return float(next(lead * 10.0 ** exponent for lead in (5.0, 2.0, 1.0) if lead * 10.0 ** exponent <= x))
+
+
+def _scale_bar(ax, step: float, spread: float, xlim) -> float:
+    #a vertical bar of a round size (about the typical size of the traces) in the top right corner of a stack. The
+    #panel's top limit is raised when the bar wouldn't fit under it
+    size, width = _round_size(step / spread), xlim[1] - xlim[0]
+    x = xlim[1] - 0.03 * width
+    ax.plot([x, x], [0.7 * step, 0.7 * step + size], color=INK_COLOR, linewidth=1.6, solid_capstyle="butt", zorder=4,
+            gid="scale")
+    ax.text(x - 0.02 * width, 0.7 * step + size / 2, f"{size:g} mV", ha="right", va="center", fontsize=8,
+            color=MARK_COLOR, gid="scale")
+    if 0.7 * step + size > ax.get_ylim()[1] - 0.1 * step: #a small spread: the bar is longer than the room over row 1
+        ax.set_ylim(top=0.8 * step + size)
+    return size
+
+
+def _finish_page(fig, title: str, notes: list, legend=None) -> None:
+    #a page's title (top left), its small print (bottom left) and, over the small print, what blue and gray are
+    inch = 1 / fig.get_figheight() #one inch as a share of the page's height
+    fig.suptitle(title, x=0.01, ha="left", fontsize=12, color=INK_COLOR)
+    top = 0.1 + 0.15 * len(notes) #inches from the bottom edge to the top of the small print
+    foot = top + 0.05 #room to keep free under the panels
+    if legend:
+        handles = [Line2D([], [], color=DATA_COLOR, linewidth=2), Line2D([], [], color=BEHIND_COLOR, linewidth=1.5)]
+        fig.legend(handles, list(legend), loc="lower left", bbox_to_anchor=(0.005, (top + 0.02) * inch), ncols=2,
+                   frameon=False, fontsize=9)
+        foot = top + 0.37
+    fig.get_layout_engine().set(rect=(0, foot * inch, 1, 1 - foot * inch))
+    fig.text(0.012, 0.1 * inch, "\n".join(notes), fontsize=8, color=MARK_COLOR, ha="left", va="bottom",
+             gid="small print")
+
+
+def _block_traces(data, pair: str, value: str = "value_mV") -> dict:
+    """
+    One pair's waveforms out of the waveform table of one block of one patient:
+        {(condition, pulse, lead): (times, values)}, pulse None for a single or a pair
+    Raises ValueError for a column missing, no rows, more than one block, no rows of that pair, or two traces under
+        one name (two channels of one lead with that pair name, or a time held twice: a table stacked twice)
+    """
+    for column in ("study_id", "block", "condition", "channel", "lead", "time_ms", value):
+        if column not in data.columns:
+            raise ValueError(f"the table has no {column!r} column (it has: {', '.join(map(str, data.columns))})")
+    if len(data) == 0:
+        raise ValueError("no rows to draw")
+    blocks = data[["study_id", "block"]].drop_duplicates()
+    if len(blocks) != 1:
+        shown = ", ".join(f"{s} {b}" for s, b in blocks.head(4).itertuples(index=False))
+        raise ValueError(f"a page draws one block of one patient, and this table holds {len(blocks)} ({shown}): "
+                         f"pick one")
+    channels = list(pd.unique(data["channel"]))
+    wanted = [channel for channel in channels if pair_name(channel) == pair]
+    if not wanted:
+        raise ValueError(f"no rows of pair {pair!r} (the table holds: "
+                         f"{', '.join(sorted({pair_name(channel) for channel in channels}))})")
+    part = data[data["channel"].isin(wanted)]
+    pulse = pd.to_numeric(part["pulse"]) if "pulse" in part else pd.Series(np.nan, index=part.index)
+    keys = [part["condition"].to_numpy(), pulse.fillna(0).astype(int).to_numpy(), part["lead"].to_numpy()]
+    traces = {}
+    for (condition, k, lead), rows in part.groupby(keys, sort=False):
+        t, v = rows["time_ms"].to_numpy(float), rows[value].to_numpy(float)
+        held = list(pd.unique(rows["channel"]))
+        if len(held) > 1:
+            raise ValueError(f"{condition}{f' pulse {k}' if k else ''} on {lead} has more than one channel named "
+                             f"{pair} ({', '.join(map(str, held))}): these rows are more than one trace")
+        if len(np.unique(t)) != len(t):
+            raise ValueError(f"{condition}{f' pulse {k}' if k else ''} on {lead} holds the same time_ms more than "
+                             f"once: these rows are more than one trace")
+        if np.any(np.diff(t) < 0):
+            ordered = np.argsort(t, kind="stable")
+            t, v = t[ordered], v[ordered]
+        traces[condition, int(k) or None, lead] = (t, v)
+    return traces
+
+
+def _block_clocks(clocks, study, block, pair: str) -> dict:
+    #crosstalk.crosstalk_clocks' rows for one pair of one block: {(condition, pulse, lead): (clock_sample, fs)}.
+    #Empty when it holds none: _clock_shift_ms refuses when a clock is needed
+    for column in crosstalk.CLOCK_COLUMNS:
+        if column not in clocks.columns:
+            raise ValueError(f"clocks has no {column!r} column: it is the table of crosstalk.crosstalk_clocks")
+    part = clocks[(clocks["study_id"] == study) & (clocks["block"] == block)]
+    part = part[part["channel"].map(pair_name) == pair]
+    pulse = pd.to_numeric(part["pulse"]).fillna(0).astype(int)
+    held = {(c, int(k) or None, lead): (float(sample), float(fs)) for c, k, lead, sample, fs
+            in zip(part["condition"], pulse, part["lead"], part["clock_sample"], part["fs"])}
+    if len(held) != len(part):
+        raise ValueError(f"clocks holds a waveform of {study} {block} {pair} more than once")
+    return held
+
+
+def _clock_shift_ms(clock: dict, moved: tuple, onto: tuple) -> float:
+    #how far (ms) to move waveform `moved` so it sits on the clock of waveform `onto`, both of one channel
+    for key in (moved, onto):
+        name = f"{key[0]}{f' pulse {key[1]}' if key[1] else ''} on {key[2]}"
+        if key not in clock or not np.isfinite(clock[key][0]):
+            raise ValueError(f"clocks has no clock_sample for {name}: the single can't be put on the pulse it "
+                             f"belongs to (clocks is crosstalk.crosstalk_clocks of the same block)")
+        if not _above_zero(clock[key][1]):
+            raise ValueError(f"clocks has no sampling rate (fs) for {name}: {clock[key][1]!r}")
+    if clock[moved][1] != clock[onto][1]:
+        raise ValueError(f"clocks has two sampling rates for one channel ({clock[moved][1]:g} and "
+                         f"{clock[onto][1]:g} Hz)")
+    return (clock[moved][0] - clock[onto][0]) / clock[onto][1] * 1000
+
+
+def _voices(variant: int) -> tuple:
+    #the voices of a variant's first and second pulse: 3 -> ("A", "B"), 5 -> ("AB", "AB")
+    names = crosstalk.VOICES[variant].split("-")
+    return names[0], names[-1]
+
+
+def _voice_name(voice: str, targets: dict) -> str:
+    #a voice in words: A is lead 1's ("STN", or "lead 1" when the table doesn't say), B is lead 2's, AB is "both"
+    return {"A": _lead_short("lead1", targets), "B": _lead_short("lead2", targets), "AB": "both"}[voice]
+
+
+def _lead_words(lead: str, targets: dict) -> str:
+    #a recording lead in words: "STN lead", or "lead 1" when the table doesn't say where it sits
+    short = _lead_short(lead, targets)
+    return short if short.startswith("lead ") else f"{short} lead"
+
+
+def _page_columns(data) -> None:
+    #a page's table: the columns of crosstalk.crosstalk_waveforms it reads, and at least one row
+    for column in ("study_id", "block", "condition", "channel", "lead", "time_ms", "value_mV"):
+        if column not in data.columns:
+            raise ValueError(f"the table has no {column!r} column (it has: {', '.join(map(str, data.columns))})")
+    if len(data) == 0:
+        raise ValueError("no rows to draw")
+
+
+def _page_setup(data, pairs) -> tuple:
+    #what every page needs from the rows it draws: (study, block, targets, pairs), the pairs asked for checked
+    _page_columns(data)
+    blocks = data[["study_id", "block"]].drop_duplicates()
+    if len(blocks) != 1:
+        shown = ", ".join(f"{s} {b}" for s, b in blocks.head(4).itertuples(index=False))
+        raise ValueError(f"a page draws one block of one patient, and this table holds {len(blocks)} ({shown}): "
+                         f"pick one")
+    held = sorted({pair_name(channel) for channel in pd.unique(data["channel"])}, key=_pair_order)
+    pairs = held if pairs is None else list(pairs)
+    missing = [pair for pair in pairs if pair not in held]
+    if missing:
+        raise ValueError(f"no rows of pair {', '.join(missing)} (the table holds: {', '.join(held)})")
+    study, block = blocks.iloc[0]
+    return study, block, _lead_targets(data), pairs
+
+
+def _small_print(study, data, hide_ms) -> str:
+    #the line under every page: whose data, what an average is, what is hidden, and what not to read off it. data:
+    #the rows that are drawn
+    counts = sorted(int(n) for n in pd.unique(data["nave"].dropna())) if "nave" in data else []
+    runs = ("Averages" if not counts else f"Average of {counts[0]} runs" if len(counts) == 1
+            else f"Averages of {counts[0]} to {counts[-1]} runs")
+    return (f"{study}. {runs}, not de-artifacted. Pale bands: each trace is hidden from {-hide_ms[0]:g} ms before a "
+            f"pulse to {hide_ms[1]:g} ms after it. Each average has its own baseline, so compare shape and timing, "
+            f"not height.")
+
+
+def _short_pair(pair: str) -> str:
+    return pair.replace("c", "") #c8-c567 -> 8-567, as the lab says it
+
+
+def crosstalk_singles_page(data, pairs=None, *, xlim=(-2.0, 30.0), hide_ms=HIDE_MS, title=None) -> Figure:
+    """
+    One patient's single pulses, one waveform per panel: a row per channel (lead 1's pairs, then lead 2's) and a
+    column per single (lead 1 fires, lead 2 fires, both fire)
+    Input: data: rows of crosstalk.crosstalk_waveforms for one block of one patient, with single_1, single_2 and
+        single_5 in it (other conditions are passed over); pairs: the pairs to draw, as pair_name has them
+        (default: every pair a single has, her ERNA pairs first, in her order); xlim: the time window in ms;
+        hide_ms: the span hidden around the pulse (hide_pulses), shown as a pale band; title: the page's title
+    Returns: the Figure. A row shares its y limits: PAGE_PAD over the row's largest |value| 3 to 20 ms after the
+        pulse (response_limit's window, both ends in). A row with nothing there (a flat or short waveform) takes
+        the largest |value| it shows instead. A panel says so when its lead is the one stimulated. A single the
+        table doesn't have for a channel says "no waveform"
+    Nothing is changed: no baseline is subtracted and the artifact stays in the data. It is hidden, not removed
+    Raises ValueError, with no figure left open, for no rows, a column missing, more than one block, a pair the
+        singles don't hold, none of the three singles in the table, or two traces under one name
+    """
+    _page_columns(data)
+    singles = [SINGLE_OF_VOICE[voice] for voice in ("A", "B", "AB")]
+    data = data[data["condition"].isin(singles)]
+    if len(data) == 0:
+        raise ValueError(f"the table holds none of {', '.join(singles)}")
+    study, block, targets, pairs = _page_setup(data, pairs)
+    data = data[data["channel"].map(pair_name).isin(pairs)]
+    traces = {pair: _block_traces(data, pair) for pair in pairs}
+    rows = [(lead, pair) for lead in sorted(pd.unique(data["lead"])) for pair in pairs
+            if any(key[2] == lead for key in traces[pair])]
+    limits = {}
+    for lead, pair in rows:
+        sizes, shown = [], []
+        for single in singles:
+            if (single, None, lead) in traces[pair]:
+                t, v = traces[pair][single, None, lead]
+                inside = np.abs(v[(t >= RESPONSE_MS[0]) & (t <= RESPONSE_MS[1]) & np.isfinite(v)])
+                sizes += [float(inside.max())] if len(inside) else []
+                shown.append(typical_size([(t, hide_pulses(t, v, (0.0,), hide_ms))], xlim, percent=100.0))
+        largest = max(sizes, default=0.0) or max([size for size in shown if np.isfinite(size)], default=0.0)
+        limits[lead, pair] = largest * (1 + PAGE_PAD) if largest > 0 else 1.0
+    fig = _new_figure(13, 1.8 * len(rows) + (0.0 if len(rows) > 1 else 0.8), PAGE_STYLE["figure.dpi"],
+                      PAGE_STYLE["figure.facecolor"])
+    try:
+        with matplotlib.rc_context(PAGE_STYLE):
+            axes = fig.subplots(len(rows), 3, sharex=True, squeeze=False)
+            for r, (lead, pair) in enumerate(rows):
+                for k, single in enumerate(singles):
+                    ax = axes[r, k]
+                    ax.axvspan(*hide_ms, color=BAND_COLOR, zorder=0, linewidth=0, gid="hidden")
+                    ax.axhline(0, color=GRID_COLOR, linewidth=0.8, zorder=1, gid="zero")
+                    if (single, None, lead) in traces[pair]:
+                        t, v = traces[pair][single, None, lead]
+                        ax.plot(t, hide_pulses(t, v, (0.0,), hide_ms), color=DATA_COLOR, linewidth=1.6, zorder=3,
+                                gid="trace", label=single)
+                    else:
+                        ax.text(0.5, 0.5, "no waveform", transform=ax.transAxes, ha="center", va="center",
+                                color=MARK_COLOR)
+                    if lead in crosstalk.LEADS_FIRING[_variant(single)]:
+                        ax.text(0.98, 0.94, "this lead is stimulated", transform=ax.transAxes, ha="right", va="top",
+                                color=MARK_COLOR, fontsize=7.5, gid="stimulated")
+                    if r == 0:
+                        voice = _voice_name(("A", "B", "AB")[k], targets)
+                        ax.set_title(f"{voice} fire" if voice == "both" else f"{voice} fires")
+                    ax.set_xlim(xlim)
+                    ax.set_ylim(-limits[lead, pair], limits[lead, pair])
+                axes[r, 0].set_ylabel(f"{_lead_words(lead, targets)}\n{_short_pair(pair)} (mV)")
+            for ax in axes[-1]:
+                ax.set_xlabel("time after the pulse (ms)")
+            _finish_page(fig, title if title is not None else f"{study} {block}: single pulses",
+                         [_small_print(study, data, hide_ms)])
+            fig.draw_without_rendering()
+    except Exception:
+        plt.close(fig)
+        raise
+    return fig
+
+
+def _cut_note(drawn: list) -> str:
+    #what a page says when draw_stack cut a trace: how many, and where a trace is cut
+    cut = sum(row["cut"] for panel in drawn for row in panel)
+    if not cut:
+        return ""
+    return (f" {cut} blue trace{' is' if cut == 1 else 's are'} cut where {'it reaches' if cut == 1 else 'they reach'}"
+            f" more than {STACK_REACH:g} rows from {'its' if cut == 1 else 'their'} own zero line.")
+
+
+def crosstalk_pairs_page(data, pair: str, clocks, *, xlim=(-2.0, 40.0), hide_ms=HIDE_MS, spread: float = SPREAD,
+                         title=None) -> Figure:
+    """
+    One channel's paired pulses for one patient: a row of panels per recording lead, a column per variant (who fires
+    first, who second), and in each panel the gaps stacked from shortest to longest under the first pulse's single
+    Input: data: rows of crosstalk.crosstalk_waveforms for one block of one patient, with the singles and the pairs
+        to draw in it (bursts and other channels are passed over); pair: the channel, as pair_name has it ("c6-c5");
+        clocks: crosstalk.crosstalk_clocks of the same block (see there: each channel has its own clock, and a
+        single of the other voice has to be moved onto the pair's); xlim: the time window in ms, time 0 the first
+        pulse; hide_ms: the span hidden around each pulse; spread: the step between stacked traces, in typical
+        sizes; title: the page's title
+    Returns: the Figure. In a panel:
+        - the top row is the single of the voice that fires first, alone
+        - every other row is one gap, named by its programmed gap in ms. Blue is the pair, hidden around both its
+          pulses. The tick is the second pulse, with a pale band over its hidden span: the gap after the first,
+          moved onto this waveform's clock
+        - gray is the single of the voice that fires second, alone, moved to where the second pulse lands and shown
+          from the end of its own hidden span. Where blue leaves gray, the first pulse changed the answer to the
+          second, or its own tail is still there: blue carries both
+        A lead's panels share one step: spread times the typical size (typical_size) of the blue traces of its five
+        panels, the pairs and the single on top of each. The last panel of the row has a scale bar. A trace may run
+        into the rows next to it, and is cut only where it is more than two rows from its own zero line (draw_stack).
+        The small print says how many traces that touched, when any
+    Nothing is added, subtracted or scaled: the single is drawn behind the pair, not taken out of it
+    Raises ValueError, with no figure left open, for no rows, a column missing, more than one block, a pair the
+        table doesn't hold, no pair condition in the table, two traces under one name, a spread that isn't a number
+        above zero, or a clock (or its sampling rate) missing for a waveform that has to be moved. clocks is read
+        only where the second pulse is another voice's
+    """
+    if not _above_zero(spread):
+        raise ValueError(f"spread must be a number above zero, not {spread!r}")
+    _page_columns(data)
+    is_pair = data["channel"].map(pair_name) == pair
+    study, block, targets, _ = _page_setup(data[is_pair] if is_pair.any() else data, [pair]) #or says what it holds
+    data = data[is_pair]
+    singles = list(SINGLE_OF_VOICE.values())
+    data = data[data["condition"].isin(singles) | data["condition"].astype(str).str.startswith("pp")]
+    if len(data) == 0:
+        raise ValueError("the table holds no pair condition (ppN_v)")
+    traces = _block_traces(data, pair)
+    clock = _block_clocks(clocks, study, block, pair)
+    gaps = sorted({crosstalk.pair_gap_ms(c): int(str(c).split("_")[0][2:]) for c, _, _ in traces
+                   if str(c).startswith("pp") and _variant(c)}.items())
+    if not gaps:
+        raise ValueError("the table holds no pair condition (ppN_v)")
+    leads = sorted({lead for _, _, lead in traces})
+    columns = {}
+    for lead in leads:
+        for variant in (1, 2, 3, 4, 5):
+            first, second = (SINGLE_OF_VOICE[voice] for voice in _voices(variant))
+            rows = [{"label": "single", "lines": []}]
+            if (first, None, lead) in traces:
+                t, v = traces[first, None, lead]
+                rows[0]["lines"].append((t, hide_pulses(t, v, (0.0,), hide_ms)))
+            for gap, n in gaps:
+                name = f"pp{n}_{variant}"
+                row = {"label": f"{gap:g}", "lines": [], "behind": [], "marks": []}
+                if (name, None, lead) in traces:
+                    lands = gap
+                    if first != second: #the second voice's single is on another clock: 0 when one voice fires twice
+                        lands += _clock_shift_ms(clock, (second, None, lead), (name, None, lead))
+                    t, v = traces[name, None, lead]
+                    row["lines"].append((t, hide_pulses(t, v, (0.0, lands), hide_ms)))
+                    row["marks"].append(lands)
+                    if (second, None, lead) in traces:
+                        ts, vs = traces[second, None, lead]
+                        after = ts > hide_ms[1] #the single, from the end of its own hidden span
+                        row["behind"].append((ts[after] + lands, vs[after]))
+                rows.append(row)
+            columns[lead, variant] = rows
+    steps = {}
+    for lead in leads:
+        lines = [line for variant in (1, 2, 3, 4, 5) for row in columns[lead, variant] for line in row["lines"]]
+        steps[lead] = spread * typical_size(lines, xlim)
+        if not (np.isfinite(steps[lead]) and steps[lead] > 0):
+            raise ValueError(f"{lead} has no waveform of {pair} that isn't flat inside {xlim[0]:g} to {xlim[1]:g} ms "
+                             f"to size the stack from")
+    fig = _new_figure(17, 5 * len(leads), PAGE_STYLE["figure.dpi"], PAGE_STYLE["figure.facecolor"])
+    try:
+        with matplotlib.rc_context(PAGE_STYLE):
+            axes = fig.subplots(len(leads), 5, sharex=True, squeeze=False)
+            drawn = []
+            for r, lead in enumerate(leads):
+                for k, variant in enumerate((1, 2, 3, 4, 5)):
+                    ax = axes[r, k]
+                    drawn.append(draw_stack(ax, columns[lead, variant], steps[lead], xlim=xlim, hide_ms=hide_ms))
+                    ax.tick_params(labelleft=(k == 0))
+                    if r == 0:
+                        first, second = (_voice_name(voice, targets) for voice in _voices(variant))
+                        ax.set_title(f"{first}, then {second}")
+                    if r == len(leads) - 1:
+                        ax.set_xlabel("time after the first pulse (ms)")
+                words = _lead_words(lead, targets)
+                axes[r, 0].set_ylabel(f"recorded on {'' if words.startswith('lead ') else 'the '}{words}\n"
+                                      f"gap between the two pulses (ms)")
+                _scale_bar(axes[r, -1], steps[lead], spread, xlim)
+            _finish_page(fig, title if title is not None else f"{study} {block}: pairs, channel {_short_pair(pair)}",
+                         [_small_print(study, data, hide_ms),
+                          "After the second pulse, blue still carries the tail of the first pulse's response."
+                          + _cut_note(drawn)],
+                         ("the pair", "the second pulse's single, alone, moved to the second pulse"))
             fig.draw_without_rendering()
     except Exception:
         plt.close(fig)
