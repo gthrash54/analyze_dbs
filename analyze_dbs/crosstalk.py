@@ -71,6 +71,9 @@ COASTLINE_NOISE_MS = 7.0
 #two equal). The pulse times logged in the 8 standard blocks put the gaps within 0.03 ms of these (preprocess_dbs).
 #That is the stimulation log, not where the second artifact peaks in an averaged waveform
 PAIR_GAPS_MS = {1: 0.25, 5: 0.96, 10: 1.92, 14: 2.88, 16: 3.85, 17: 4.81, 18: 5.77, 19: 6.73, 20: 7.69, 23: 15.38}
+#pulses per voice in a burst (preprocess_dbs.crosstalk.BURST_PULSES): a burst's pulses are numbered 1 to 10, or 1 to
+#20 where the leads take turns (_3, _4)
+BURST_PULSES = 10
 
 
 def split_condition(name: str) -> tuple:
@@ -89,7 +92,7 @@ def pair_gap_ms(condition: str):
     kind = condition.split("_")[0]
     if not kind.startswith("pp"):
         return None
-    if not kind[2:].isdigit() or int(kind[2:]) not in PAIR_GAPS_MS:
+    if not kind[2:].isdigit() or str(int(kind[2:])) != kind[2:] or int(kind[2:]) not in PAIR_GAPS_MS: #pp01 isn't pp1
         raise ValueError(f"{condition!r} isn't a pair of this protocol (pp{', pp'.join(map(str, PAIR_GAPS_MS))})")
     return PAIR_GAPS_MS[int(kind[2:])]
 

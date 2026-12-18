@@ -563,7 +563,7 @@ def test_crosstalk_grid_says_whose_pulse_a_burst_pulse_is():
         return plots.crosstalk_grid(data).axes[0].get_title().split("\n")[1:]
 
     assert second_line("bursthf_1", 10) == ["lead 1 (STN) fires"]
-    assert second_line("burstlf_5", 20) == ["both leads fire"]
+    assert second_line("burstlf_5", 10) == ["both leads fire"]
     assert second_line("bursthf_3", 20) == ["lead 1 (STN) and lead 2 (GPi) in turn", "pulse 20 is lead 2 (GPi)'s"]
     assert second_line("burstlf_3", 1) == ["lead 1 (STN) and lead 2 (GPi) in turn", "pulse 1 is lead 1 (STN)'s"]
     assert second_line("bursthf_4", 20) == ["lead 2 (GPi) and lead 1 (STN) in turn", "pulse 20 is lead 1 (STN)'s"]
@@ -594,3 +594,433 @@ def test_crosstalk_grid_sharey_all_links_every_panel():
     fig = plots.crosstalk_grid(singles_table())
     assert fig.axes[0].get_shared_y_axes().joined(fig.axes[0], fig.axes[2])
     assert not fig.axes[0].get_shared_y_axes().joined(fig.axes[0], fig.axes[5])
+
+
+#measures: per-patient values joined by lines, and the group mean
+
+MEASURE_CONDITIONS = ["single_1", "single_2", "single_5"]
+MEAN_LABEL = "mean of the patients\nwith a value there" #the legend says whose mean it is
+
+
+def measure_table(patients=("p1", "p2", "p3")):
+    """
+    A made-up crosstalk measure table, one row per (patient, lead, pair, condition), as crosstalk_erna_mV.csv has:
+        rms = patient number + 10 * condition number + 100 * pair number (+ 1000 on lead 2)
+    so for 3 patients the mean over patients is the middle patient's value
+    """
+    rows = []
+    for p, patient in enumerate(patients, start=1):
+        for lead in ("lead1", "lead2"):
+            for k, pair in enumerate(PAIRS, start=1):
+                for c, condition in enumerate(MEASURE_CONDITIONS, start=1):
+                    variant = int(condition.split("_")[1])
+                    rows.append({"study_id": patient, "block": "crosstalk", "condition": condition, "pulse": np.nan,
+                                 "channel": f"{lead}_c{pair[0]}-{lead}_c{pair[1]}", "lead": lead,
+                                 "target": {"lead1": "stn", "lead2": "gpi"}[lead], "voices": VOICES[variant],
+                                 "lead_fires": lead in FIRING[variant], "nave": 15,
+                                 "rms": float(p + 10 * c + 100 * k + (1000 if lead == "lead2" else 0)),
+                                 "n_peaks": float(c)})
+    return pd.DataFrame(rows)
+
+
+def one_panel_table():
+    #one lead and one pair: one row per (patient, condition)
+    m = measure_table()
+    return m[(m["lead"] == "lead1") & (m["channel"] == "lead1_c6-lead1_c5")]
+
+
+def patient_lines(ax):
+    return [line for line in ax.lines if line.get_gid() == "patient"]
+
+
+def counts(ax):
+    #the "n = k" notes of a panel as {x position: text}
+    return {text.xy[0]: text.get_text() for text in ax.texts if text.get_gid() == "count"}
+
+
+def test_draw_patient_lines_a_line_per_patient_and_the_mean():
+    data = one_panel_table()
+    ax = new_axes()
+    drawn = plots.draw_patient_lines(ax, data, "condition", "rms")
+    assert list(drawn["patients"]) == ["p1", "p2", "p3"]
+    #pair 1 on lead 1: patient number + 10 * condition number + 100
+    for p, (patient, line) in enumerate(drawn["patients"].items(), start=1):
+        assert line.get_label() == patient and line.get_gid() == "patient"
+        assert list(line.get_xdata()) == [0, 1, 2]
+        assert list(line.get_ydata()) == [p + 110, p + 120, p + 130]
+    assert list(drawn["mean"].get_ydata()) == [112, 122, 132] and drawn["mean"].get_label() == "mean"
+    assert list(drawn["mean"].get_xdata()) == [0, 1, 2] and drawn["mean"].get_gid() == "mean"
+    assert [tick.get_text() for tick in ax.get_xticklabels()] == MEASURE_CONDITIONS
+    assert list(ax.get_xticks()) == [0, 1, 2] and ax.get_xlim() == (-0.5, 2.5)
+    assert ax.get_ylabel() == "rms"
+    #every patient the same quiet color unless colors are given, and the mean on top of them
+    assert len({line.get_color() for line in drawn["patients"].values()}) == 1
+    assert drawn["mean"].get_zorder() > max(line.get_zorder() for line in drawn["patients"].values())
+    assert drawn["mean"].get_linewidth() > max(line.get_linewidth() for line in drawn["patients"].values())
+    assert counts(ax) == {} #every patient has a value everywhere: nothing to say
+
+
+def test_draw_patient_lines_order_labels_colors():
+    data = one_panel_table()
+    ax = new_axes()
+    drawn = plots.draw_patient_lines(ax, data, "condition", "rms", order=iter(["single_5", "single_1"]),
+                                     labels={"single_5": "both", "single_1": "lead 1"},
+                                     colors={"p1": "#111111", "p2": "#222222", "p3": "#333333"}, mean=False,
+                                     ylabel="RMS (mV)")
+    assert drawn["mean"] is None and not [line for line in ax.lines if line.get_gid() == "mean"]
+    assert list(drawn["patients"]["p2"].get_ydata()) == [132, 112]
+    assert [tick.get_text() for tick in ax.get_xticklabels()] == ["both", "lead 1"]
+    assert [line.get_color() for line in drawn["patients"].values()] == ["#111111", "#222222", "#333333"]
+    assert ax.get_ylabel() == "RMS (mV)"
+    #a patient with no color given keeps the quiet one
+    ax = new_axes()
+    drawn = plots.draw_patient_lines(ax, data, "condition", "rms", colors={"p2": "#222222"})
+    assert drawn["patients"]["p2"].get_color() == "#222222"
+    assert drawn["patients"]["p1"].get_color() == drawn["patients"]["p3"].get_color() == plots.PATIENT_COLOR
+
+
+def test_draw_patient_lines_a_missing_value_is_a_gap_not_a_zero():
+    data = one_panel_table().copy()
+    #p1 has no value at single_2 (NaN), and p3 has no row at single_5
+    data.loc[(data["study_id"] == "p1") & (data["condition"] == "single_2"), "rms"] = np.nan
+    data = data[~((data["study_id"] == "p3") & (data["condition"] == "single_5"))]
+    ax = new_axes()
+    drawn = plots.draw_patient_lines(ax, data, "condition", "rms")
+    np.testing.assert_array_equal(drawn["patients"]["p1"].get_ydata(), [111, np.nan, 131])
+    np.testing.assert_array_equal(drawn["patients"]["p3"].get_ydata(), [113, 123, np.nan])
+    #the mean is over the patients that have a value: (122 + 123) / 2 and (131 + 132) / 2
+    assert list(drawn["mean"].get_ydata()) == [112, 122.5, 131.5]
+    #and the panel says how many that is where it isn't everyone
+    assert counts(ax) == {1: "n = 2", 2: "n = 2"}
+    #the counts get a band of their own under the values, so one never sits on a point: the values run from 111
+    #to 132, so 16% of 21 below and 6% above
+    assert ax.get_ylim() == pytest.approx((111 - 3.36, 132 + 1.26))
+    #no patient has a value: no mean there, and the count says 0
+    data.loc[data["condition"] == "single_1", "rms"] = np.nan
+    ax = new_axes()
+    drawn = plots.draw_patient_lines(ax, data, "condition", "rms")
+    np.testing.assert_array_equal(drawn["mean"].get_ydata(), [np.nan, 122.5, 131.5])
+    assert counts(ax) == {0: "n = 0", 1: "n = 2", 2: "n = 2"}
+
+
+def test_draw_patient_lines_one_value_per_patient():
+    #four pairs under one condition: which one is the patient's value is the caller's choice, not an average here
+    m = measure_table()
+    lead = m[m["lead"] == "lead1"]
+    ax = new_axes()
+    with pytest.raises(ValueError, match="channel"):
+        plots.draw_patient_lines(ax, lead, "condition", "rms")
+    with pytest.raises(ValueError, match="no rows"):
+        plots.draw_patient_lines(ax, lead.iloc[:0], "condition", "rms")
+    with pytest.raises(ValueError, match="coastline"):
+        plots.draw_patient_lines(ax, one_panel_table(), "condition", "coastline")
+    with pytest.raises(ValueError, match="single_3"):
+        plots.draw_patient_lines(ax, one_panel_table(), "condition", "rms", order=["single_1", "single_3"])
+    with pytest.raises(ValueError, match="twice"):
+        plots.draw_patient_lines(ax, one_panel_table(), "condition", "rms", order=["single_1", "single_1"])
+    with pytest.raises(ValueError, match="not-a-color"):
+        plots.draw_patient_lines(ax, one_panel_table(), "condition", "rms", colors={"p1": "not-a-color"})
+    #a patient with no name can't be told from another
+    blank = one_panel_table().copy()
+    blank.loc[blank["study_id"] == "p2", "study_id"] = None
+    with pytest.raises(ValueError, match="study_id"):
+        plots.draw_patient_lines(ax, blank, "condition", "rms")
+    #text where a number belongs
+    words = one_panel_table().astype({"rms": object})
+    words.iloc[0, words.columns.get_loc("rms")] = "big"
+    with pytest.raises(ValueError, match="rms"):
+        plots.draw_patient_lines(ax, words, "condition", "rms")
+    assert not ax.lines and not ax.texts #nothing was drawn by any of the refused calls
+
+
+def test_crosstalk_measure_grid_is_recording_lead_by_pair():
+    m = measure_table()
+    fig = plots.crosstalk_measure_grid(m, "rms")
+    assert len(fig.axes) == 8
+    for r, lead in enumerate(("lead1", "lead2")):
+        for k in range(4):
+            ax = panel(fig, r, k, 4)
+            lines = patient_lines(ax)
+            assert [line.get_label() for line in lines] == ["p1", "p2", "p3"]
+            base = 100 * (k + 1) + (1000 if lead == "lead2" else 0)
+            assert list(lines[0].get_ydata()) == [base + 11, base + 21, base + 31]
+            mean = [line for line in ax.lines if line.get_gid() == "mean"]
+            assert len(mean) == 1 and list(mean[0].get_ydata()) == [base + 12, base + 22, base + 32]
+    assert [panel(fig, 0, k, 4).get_title() for k in range(4)] == ["c6-c5", "c7-c6", "c5-c7", "c8-c567"]
+    assert panel(fig, 0, 0, 4).get_ylabel() == "recorded on lead 1 (STN)\nrms"
+    assert panel(fig, 1, 0, 4).get_ylabel() == "recorded on lead 2 (GPi)\nrms"
+    ticks = [tick.get_text() for tick in panel(fig, 1, 0, 4).get_xticklabels()]
+    assert ticks == ["single_1\nSTN fires", "single_2\nGPi fires", "single_5\nboth fire"]
+    #a patient keeps its color in every panel, and the legend names the patients and the mean
+    colors = [[line.get_color() for line in patient_lines(ax)] for ax in fig.axes]
+    assert all(c == colors[0] for c in colors) and len(set(colors[0])) == 3
+    assert [text.get_text() for text in fig.legends[0].get_texts()] == ["p1", "p2", "p3", MEAN_LABEL]
+    assert fig.get_suptitle() == "crosstalk rms: 3 patients"
+    #a lead's panels share their y axis, so the pairs compare along a row. The leads don't
+    assert panel(fig, 0, 0, 4).get_ylim() == panel(fig, 0, 3, 4).get_ylim()
+    assert panel(fig, 0, 0, 4).get_ylim() != panel(fig, 1, 0, 4).get_ylim()
+    assert panel(fig, 0, 0, 4).get_shared_y_axes().joined(panel(fig, 0, 0, 4), panel(fig, 0, 3, 4))
+    assert not panel(fig, 0, 0, 4).get_shared_y_axes().joined(panel(fig, 0, 0, 4), panel(fig, 1, 0, 4))
+    #sharey="none": every panel its own
+    fig = plots.crosstalk_measure_grid(m, "rms", sharey="none")
+    assert panel(fig, 0, 0, 4).get_ylim() != panel(fig, 0, 3, 4).get_ylim()
+
+
+def test_crosstalk_measure_grid_picks_and_refuses():
+    m = measure_table()
+    fig = plots.crosstalk_measure_grid(m, "n_peaks", conditions=["single_5", "single_1"], ylabel="peaks",
+                                       title="mine", colors={"p1": "#111111", "p2": "#222222", "p3": "#333333"})
+    ax = fig.axes[0]
+    assert list(patient_lines(ax)[0].get_ydata()) == [3, 1]
+    assert ax.get_ylabel() == "recorded on lead 1 (STN)\npeaks" and fig.get_suptitle() == "mine"
+    assert [line.get_color() for line in patient_lines(ax)] == ["#111111", "#222222", "#333333"]
+    for wrong, said in [({"conditions": ["single_3"]}, "single_3"), ({"conditions": ["pp20_1"]}, "pp20_1"),
+                        ({"value": "amplitudes_1"}, "amplitudes_1"), ({"sharey": "all"}, "sharey"),
+                        ({"colors": {"p1": "not-a-color"}}, "not-a-color")]:
+        with pytest.raises(ValueError, match=said):
+            plots.crosstalk_measure_grid(m, **{"value": "rms", **wrong})
+    #one patient picked out by color: the others stay quiet, and the legend says which is which
+    picked = plots.crosstalk_measure_grid(m, "rms", colors={"p2": "#ec4647"})
+    assert [line.get_color() for line in patient_lines(picked.axes[0])] == [plots.PATIENT_COLOR, "#ec4647",
+                                                                           plots.PATIENT_COLOR]
+    assert [text.get_text() for text in picked.legends[0].get_texts()] == ["p2", "another patient", MEAN_LABEL]
+    plt.close(picked)
+    with pytest.raises(ValueError, match="no rows"):
+        plots.crosstalk_measure_grid(m.iloc[:0], "rms")
+    #two tables stacked (mV and z, or two blocks of one patient) are two values per patient: refused
+    both = pd.concat([m.assign(units="V"), m.assign(units="z")], ignore_index=True)
+    with pytest.raises(ValueError, match="units"):
+        plots.crosstalk_measure_grid(both, "rms")
+    #so are several pulses of a burst
+    burst = m[m["condition"] == "single_1"].assign(condition="bursthf_1")
+    burst = pd.concat([burst.assign(pulse=float(k)) for k in (9, 10)])
+    with pytest.raises(ValueError, match="pulse"):
+        plots.crosstalk_measure_grid(burst, "rms")
+    assert plt.get_fignums() == [fig.number] #no refused figure is left open
+    #more patients than fixed colors: every patient the same quiet color, and the legend says so
+    many = measure_table(tuple(f"p{k}" for k in range(1, 10)))
+    fig = plots.crosstalk_measure_grid(many, "rms")
+    assert {line.get_color() for line in patient_lines(fig.axes[0])} == {plots.PATIENT_COLOR}
+    assert [text.get_text() for text in fig.legends[0].get_texts()] == ["a patient", MEAN_LABEL]
+
+
+def test_crosstalk_measure_grid_a_value_missing_keeps_its_place():
+    #p3 has no single_2 on lead 1 c6-c5 at all, and nobody has single_5 on lead 2 c7-c6
+    m = measure_table()
+    gone = (m["study_id"] == "p3") & (m["condition"] == "single_2") & (m["channel"] == "lead1_c6-lead1_c5")
+    nobody = (m["condition"] == "single_5") & (m["channel"] == "lead2_c7-lead2_c6")
+    fig = plots.crosstalk_measure_grid(m[~gone & ~nobody], "rms")
+    ax = panel(fig, 0, 0, 4)
+    np.testing.assert_array_equal(patient_lines(ax)[2].get_ydata(), [113, np.nan, 133])
+    assert counts(ax) == {1: "n = 2"}
+    #lead 1's panels share the band: its values run from 111 (p1, pair 1, single_1) to 433 (p3, pair 4, single_5)
+    assert ax.get_ylim() == panel(fig, 0, 3, 4).get_ylim() == pytest.approx((111 - 0.16 * 322, 433 + 0.06 * 322))
+    #the condition nobody has stays on the axis, empty: the other conditions don't move over
+    ax = panel(fig, 1, 1, 4)
+    np.testing.assert_array_equal(patient_lines(ax)[0].get_ydata(), [1211, 1221, np.nan])
+    assert counts(ax) == {2: "n = 0"}
+    assert counts(panel(fig, 1, 0, 4)) == {}
+    ticks = [tick.get_text() for tick in panel(fig, 1, 1, 4).get_xticklabels()]
+    assert ticks == ["single_1\nSTN fires", "single_2\nGPi fires", "single_5\nboth fire"]
+    #a patient with no rows on one lead is still a line in the legend, and a gap in that lead's panels
+    fig = plots.crosstalk_measure_grid(m[~((m["study_id"] == "p2") & (m["lead"] == "lead2"))], "rms")
+    assert [line.get_label() for line in patient_lines(panel(fig, 1, 0, 4))] == ["p1", "p2", "p3"]
+    assert np.isnan(patient_lines(panel(fig, 1, 0, 4))[1].get_ydata()).all()
+    #and the mean is the other two's: (1111 + 1113) / 2, and so on
+    mean = next(line for line in panel(fig, 1, 0, 4).lines if line.get_gid() == "mean")
+    assert list(mean.get_ydata()) == [1112, 1122, 1132]
+    assert counts(panel(fig, 1, 0, 4)) == {0: "n = 2", 1: "n = 2", 2: "n = 2"}
+    assert counts(panel(fig, 0, 0, 4)) == {}
+
+
+def test_crosstalk_measure_grid_one_pulse_of_a_burst():
+    #a burst pulse is a condition like any other once one pulse is picked, and the title says which
+    m = measure_table()
+    last = m[m["condition"] == "single_1"].assign(condition="burstlf_3", pulse=20.0)
+    whole = m[m["condition"] == "single_2"].assign(condition="bursthf_1", pulse=10.0)
+    pair = m[m["condition"] == "single_5"].assign(condition="pp17_4")
+    fig = plots.crosstalk_measure_grid(pd.concat([last, whole, pair]), "rms")
+    ticks = [tick.get_text() for tick in panel(fig, 1, 0, 4).get_xticklabels()] #the bottom row carries the ticks
+    assert ticks == ["pp17_4\n4.81 ms\nGPi, then STN", "bursthf_1\npulse 10\nSTN fires",
+                     "burstlf_3\npulse 20\nGPi's turn"]
+    assert list(patient_lines(fig.axes[0])[0].get_ydata()) == [131, 121, 111]
+    #with no targets in the table the leads go by number
+    fig = plots.crosstalk_measure_grid(m.drop(columns="target"), "rms")
+    ticks = [tick.get_text() for tick in panel(fig, 1, 0, 4).get_xticklabels()]
+    assert ticks == ["single_1\nlead 1 fires", "single_2\nlead 2 fires", "single_5\nboth fire"]
+    assert fig.axes[0].get_ylabel() == "recorded on lead 1\nrms"
+
+
+#from the outside check of the measure figures (Codex, 2026-12-18)
+
+def small(x, y, patient=None, **more):
+    #a little measure table: one row per value given
+    return pd.DataFrame({"study_id": patient if patient is not None else ["a"] * len(x), "x": x, "y": y, **more})
+
+
+def test_draw_patient_lines_matches_labels_by_one_rule():
+    #true/false and 1/0 are equal in Python, and so they are here, the same way at every step
+    drawn = plots.draw_patient_lines(new_axes(), small([True, False], [9.0, 13.0]), "x", "y", order=[1, 0])
+    assert list(drawn["patients"]["a"].get_ydata()) == [9, 13]
+    drawn = plots.draw_patient_lines(new_axes(), small([1, 0], [9.0, 13.0]), "x", "y", order=[True, False])
+    assert list(drawn["patients"]["a"].get_ydata()) == [9, 13]
+    #whole numbers read from a CSV as pandas' own integers
+    table = small(pd.array([1, 2, 3], dtype="Int64"), [9.0, 13.0, 17.0])
+    drawn = plots.draw_patient_lines(new_axes(), table, "x", "y", order=[3, 1])
+    assert list(drawn["patients"]["a"].get_ydata()) == [17, 9]
+    #a row with no x, or labels of two kinds, could be matched one way here and another there: refused
+    ax = new_axes()
+    for x in ([1, None], [1.0, np.nan], pd.array([1, pd.NA], dtype="Int64"), ["a", ""]):
+        with pytest.raises(ValueError, match="have no x"):
+            plots.draw_patient_lines(ax, small(x, [9.0, 13.0]), "x", "y")
+    for x in ([1, "B"], [True, 2]):
+        with pytest.raises(ValueError, match="more than one kind"):
+            plots.draw_patient_lines(ax, small(x, [9.0, 13.0]), "x", "y")
+    with pytest.raises(ValueError, match="no value of x"):
+        plots.draw_patient_lines(ax, small([1, 2], [9.0, 13.0]), "x", "y", order=[])
+    assert not ax.lines
+
+
+def test_draw_patient_lines_a_patient_is_one_name():
+    #1, True and "1" would be one patient by one rule and two by another: a column of mixed kinds is refused
+    ax = new_axes()
+    for names, said in [([1, True], "more than one kind"), ([1, "1"], "more than one kind"),
+                        (["a", ""], "have no study_id"), (["a", None], "have no study_id")]:
+        with pytest.raises(ValueError, match=said):
+            plots.draw_patient_lines(ax, small([1, 2], [9.0, 13.0], patient=names), "x", "y")
+    assert not ax.lines
+    #numbers as patients sort as numbers, and the patient column can have another name
+    table = small([1, 1, 1], [5.0, 6.0, 7.0], patient=[2, 10, 1]).rename(columns={"study_id": "subject"})
+    drawn = plots.draw_patient_lines(new_axes(), table, "x", "y", patient="subject")
+    assert list(drawn["patients"]) == [1, 2, 10]
+    assert [line.get_label() for line in drawn["patients"].values()] == ["1", "2", "10"]
+    assert list(drawn["mean"].get_ydata()) == [6]
+    #one patient: the mean is that patient, and no count is written
+    ax = new_axes()
+    drawn = plots.draw_patient_lines(ax, small([1, 2], [9.0, 13.0]), "x", "y")
+    assert list(drawn["mean"].get_ydata()) == [9, 13] and counts(ax) == {}
+    #the patients are the ones with a row at an x that is drawn: b has none at x 1
+    ax = new_axes()
+    drawn = plots.draw_patient_lines(ax, small([1, 2], [9.0, 13.0], patient=["a", "b"]), "x", "y", order=[1])
+    assert list(drawn["patients"]) == ["a"] and counts(ax) == {}
+
+
+def test_draw_patient_lines_values_are_numbers():
+    ax = new_axes()
+    with pytest.raises(ValueError, match="infinite"):
+        plots.draw_patient_lines(ax, small([1, 2], [9.0, np.inf]), "x", "y")
+    with pytest.raises(ValueError, match="isn't a column of numbers"):
+        plots.draw_patient_lines(ax, small([1, 2], pd.to_datetime(["2026-01-01", "2026-01-02"])), "x", "y")
+    with pytest.raises(ValueError, match="isn't a column of numbers"):
+        plots.draw_patient_lines(ax, small([1, 2], [True, False]), "x", "y")
+    assert not ax.lines
+    #a value at an x that isn't drawn is not read, so it can't stop the panel
+    drawn = plots.draw_patient_lines(ax, small([1, 2], [9.0, np.inf]), "x", "y", order=[1])
+    assert list(drawn["patients"]["a"].get_ydata()) == [9]
+    #two rows at one x that differ only in a number with a fraction: the message still names the column
+    twice = small([1, 1], [9.0, 13.0], depth=[1.5, 2.5])
+    with pytest.raises(ValueError, match="depth"):
+        plots.draw_patient_lines(new_axes(), twice, "x", "y")
+
+
+def test_a_count_never_sits_on_a_point():
+    #drawn for real: the count's box is under the lowest point of the panel
+    data = one_panel_table()
+    data = data[~((data["study_id"] == "p3") & (data["condition"] == "single_5"))]
+    fig = plt.figure(figsize=(3, 2.2))
+    ax = fig.subplots()
+    plots.draw_patient_lines(ax, data, "condition", "rms")
+    fig.canvas.draw()
+    note = next(text for text in ax.texts if text.get_gid() == "count").get_window_extent()
+    lowest = min(ax.transData.transform((x, y))[1] for line in ax.lines
+                 for x, y in zip(line.get_xdata(), line.get_ydata()) if np.isfinite(y))
+    assert note.y1 < lowest - 2 #pixels: clear of the marker's edge too
+
+
+def burst_rows(condition, pulses):
+    #a made-up burst: the single_1 rows of the measure table renamed, one copy per pulse value
+    rows = measure_table()
+    rows = rows[rows["condition"] == "single_1"].assign(condition=condition)
+    return pd.concat([rows.assign(pulse=pulse) for pulse in pulses], ignore_index=True)
+
+
+def test_a_burst_pulse_number_is_checked():
+    #the number says whose pulse it is where the leads take turns, so a wrong or missing one is refused
+    for condition, pulses, said in [("burstlf_3", [19.9], "19.9"), ("burstlf_3", [21.0], "1 to 20"),
+                                    ("bursthf_1", [11.0], "1 to 10"), ("bursthf_1", [0.0], "1 to 10"),
+                                    ("burstlf_3", [20.0, 19.0], "pick one pulse"),
+                                    ("burstlf_3", ["twenty"], "isn't a number")]:
+        with pytest.raises(ValueError, match=said):
+            plots.crosstalk_measure_grid(burst_rows(condition, pulses), "rms")
+    #half the patients' rows with no pulse: nothing says those are pulse 20
+    rows = burst_rows("burstlf_3", [20.0])
+    rows.loc[rows["study_id"] == "p2", "pulse"] = np.nan
+    with pytest.raises(ValueError, match="no pulse"):
+        plots.crosstalk_measure_grid(rows, "rms")
+    with pytest.raises(ValueError, match="pulse"):
+        plots.crosstalk_measure_grid(burst_rows("burstlf_3", [20.0]).drop(columns="pulse"), "rms")
+    assert plt.get_fignums() == []
+
+    def tick(condition, pulse):
+        fig = plots.crosstalk_measure_grid(burst_rows(condition, [pulse]), "rms")
+        return panel(fig, 1, 0, 4).get_xticklabels()[0].get_text()
+
+    #a pulse written as text is still its number, and the odd pulses are the first lead's
+    assert tick("burstlf_3", "20.0") == "burstlf_3\npulse 20\nGPi's turn"
+    assert tick("burstlf_3", 19.0) == "burstlf_3\npulse 19\nSTN's turn"
+    assert tick("burstlf_4", 3) == "burstlf_4\npulse 3\nGPi's turn"
+    assert tick("bursthf_4", 20) == "bursthf_4\npulse 20\nSTN's turn"
+    #a single or a pair has no pulse number: whatever its pulse column holds is passed over
+    filled = measure_table().assign(pulse=0)
+    fig = plots.crosstalk_measure_grid(filled, "rms")
+    assert panel(fig, 1, 0, 4).get_xticklabels()[0].get_text() == "single_1\nSTN fires"
+    waves = singles_table().assign(pulse=0)
+    assert plots.crosstalk_grid(waves).axes[0].get_title() == "single_1 (n = 15)\nlead 1 (STN) fires"
+
+
+def test_leads_are_named_only_when_every_patient_agrees():
+    #one patient's leads sit the other way round: no lead is named for the whole figure, they go by number
+    m = measure_table()
+    swapped = m["study_id"] == "p3"
+    m.loc[swapped, "target"] = m.loc[swapped, "target"].map({"stn": "gpi", "gpi": "stn"})
+    fig = plots.crosstalk_measure_grid(m, "rms")
+    assert panel(fig, 0, 0, 4).get_ylabel() == "recorded on lead 1\nrms"
+    ticks = [tick.get_text() for tick in panel(fig, 1, 0, 4).get_xticklabels()]
+    assert ticks == ["single_1\nlead 1 fires", "single_2\nlead 2 fires", "single_5\nboth fire"]
+    #the same target written in another case, or left blank on some rows, is still one target
+    m = measure_table()
+    m.loc[m["study_id"] == "p3", "target"] = m.loc[m["study_id"] == "p3", "target"].str.upper()
+    m.loc[m["study_id"] == "p2", "target"] = None
+    assert panel(plots.crosstalk_measure_grid(m, "rms"), 0, 0, 4).get_ylabel() == "recorded on lead 1 (STN)\nrms"
+
+
+def test_crosstalk_measure_grid_more_refusals_and_room_for_ticks(monkeypatch):
+    m = measure_table()
+    for wrong, said in [({"conditions": ["single_1", "single_1"]}, "twice"), ({"conditions": ["pp01_1"]}, "pp01_1")]:
+        with pytest.raises(ValueError, match=said):
+            plots.crosstalk_measure_grid(m, "rms", **wrong)
+    for column in ("lead", "channel", "condition", "study_id"):
+        blank = m.copy()
+        blank.loc[blank.index[:3], column] = None
+        with pytest.raises(ValueError, match=f"have no {column}"):
+            plots.crosstalk_measure_grid(blank, "rms")
+    assert plt.get_fignums() == []
+    #a failure while the panels are being drawn doesn't leave the half-made figure open
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("made up")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(plots, "_draw_patient_table", broken)
+        with pytest.raises(RuntimeError, match="made up"):
+            plots.crosstalk_measure_grid(m, "rms")
+    assert plt.get_fignums() == []
+    #the panels are as wide as their ticks need: 0.85 inch a condition, and never under 2.3
+    assert plots.crosstalk_measure_grid(m, "rms").get_figwidth() == pytest.approx(4 * 2.55 + 1.9)
+    pairs = pd.concat([m[m["condition"] == "single_1"].assign(condition=f"pp17_{v}") for v in range(1, 6)])
+    fig = plots.crosstalk_measure_grid(pairs, "rms")
+    assert fig.get_figwidth() == pytest.approx(4 * 4.25 + 1.9)
+    fig.canvas.draw()
+    boxes = [tick.get_window_extent() for tick in panel(fig, 1, 0, 4).get_xticklabels()]
+    assert [tick.get_text() for tick in panel(fig, 1, 0, 4).get_xticklabels()][2] == "pp17_3\n4.81 ms\nSTN, then GPi"
+    assert all(boxes[k].x1 < boxes[k + 1].x0 for k in range(len(boxes) - 1)) #no tick label runs into the next

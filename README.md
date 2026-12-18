@@ -131,6 +131,33 @@ panel. A column's title says who fires, a pair's gap, a burst's pulse, and how m
 - Names are checked. A condition that isn't one of the protocol's is refused, not given a title.
 - Nothing is changed for the figure: no baseline is subtracted, nothing is filtered, and the artifact stays in.
 
+Measures across patients:
+
+```python
+import pandas as pd
+
+m = pd.read_csv("out/_tables/crosstalk/crosstalk_erna_mV.csv")
+singles = m[m["condition"].isin(["single_1", "single_2", "single_5"])]
+fig = plots.crosstalk_measure_grid(singles, "rms", ylabel="RMS (mV)")
+```
+
+`crosstalk_measure_grid` has a row per recording lead and a column per ERNA pair. In each panel every patient's
+value is joined by a line across the conditions, with the mean of the patients on top. `draw_patient_lines(ax,
+data, x, y)` draws one such panel from any table with one row per patient and value of `x`.
+
+- Nothing is combined. Each pair is its own panel, and two rows for one patient at one condition are refused
+  (two tables stacked, or several pulses of a burst). Every patient counts once in a mean.
+- A missing value is a gap, never a zero. The mean is then over the patients that have a value, and the panel
+  says how many (`n = 7`). Where that count changes from one condition to the next, the mean's slope also carries
+  the change in who is counted, and can point the other way from the patients that have both. Read the patients'
+  lines there.
+- A pair's measures are read 3 to 20 ms after the first pulse, where the second pulse's artifact sits for most
+  gaps. A pair's value in this figure is not a response size.
+- A burst is one pulse of it, and every row needs its pulse number: where the leads take turns the number says
+  whose pulse it is.
+- The leads are named by their targets only when every patient's agree. Otherwise they go by number.
+- `colors={"uh3015": "red"}` picks one patient out and leaves the others gray.
+
 A figure function returns the figure and saves nothing. In a notebook the figure shows by itself at the end of its
 cell. Write `fig = plots.crosstalk_grid(...)`, since a bare call on a cell's last line shows it twice. In a script
 that makes many figures, close each one after saving it (`matplotlib.pyplot.close(fig)`).
