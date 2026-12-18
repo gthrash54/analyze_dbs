@@ -245,6 +245,57 @@ per patient and the mean of the patients on top.
 - In the measure grid a small gray number under a point says how many patients have a value there, in a row that
   starts with `n`. A depth with no number has every patient of the figure.
 - A title that is wider than its figure is broken into lines, so a figure of one pair still says what it shows.
+  A title that would run into the legend beside the panels is centered on the room left of the legend, and its
+  lines are shortened until the widest fits.
+
+Stage 2 figures:
+
+```python
+from analyze_dbs import stage2
+
+path = Path("out/uh3004/stage2/dbs1_3.h5")
+waves = stage2.stage2_waveforms([path], conditions=["single"], stims=["stim3"])  # one run
+fig = plots.stage2_lead_grid(waves[waves["channel"].str.startswith("lead1_")])   # on one lead
+
+burst = [f"burstNoProbe_{k}" for k in range(1, 11)]
+waves = stage2.stage2_waveforms([path], conditions=burst, stims=["stim3"])
+fig = plots.stage2_lead_grid(waves[waves["channel"].str.startswith("lead2_")], xlim=(-1, 7.5))
+```
+
+`stage2_lead_grid` lays one lead's 12 stage 2 pairs out as the lead: contact 8 at the top, contact 1 at the
+bottom, a panel per pair and a line per condition.
+
+- The five rows are the groups of Sarah's stage 2 figures (`dbsrow` in her dashboard code): 8 and the dorsal
+  ring, the dorsal ring's pairs, the pairs from one ring to the other, the ventral ring's pairs, 1 and the ventral
+  ring. A pair is in the same spot in every figure.
+- A figure draws one patient, block, run (`stim`), branch and one lead's channels. A table that holds two is
+  refused, and the message names what to pick from.
+- On the lead that stimulates, a pair with the stimulating contact in it has no waveform, and its place is empty:
+  7 of the 12 pairs are left. The lead that does not stimulate has all 12.
+- Two differences from her layout. Hers drops the row that is empty for the stimulating contact, so a pair moves
+  from one contact's figure to the next. Here the five rows stay. And hers has no place for `c567-c234`, the pair
+  of the two whole rings. Here it is at the end of the dorsal to ventral row, in a fourth column that is there
+  only when the table holds that pair.
+- By default the panels share one y limit, so sizes compare over the lead. `sharey="none"` gives each panel its
+  own, so every shape shows and sizes do not compare.
+- The limits come from each waveform's own response: from 3 ms after its first pulse to 20 ms after its last,
+  over the part the figure shows, with its own pulses left out. Narrow `xlim` and the limits follow.
+- A pulse of a burst is cut where the next pulse comes, at 7.7 ms, and its last samples already hold the start of
+  that pulse. A waveform that stops inside the response window has its last 1 ms left out of the limits. Draw
+  the burst to 7.5 ms, as her figures do, and the start of the next pulse is off the figure too.
+- The window shown runs from 1 ms before the pulse to 25 ms after the last pulse marked.
+- Time 0 is where preprocess_dbs has the waveform's own pulse. Not de-artifacted, a pair (`pair_isi<gap>`) starts
+  at its conditioning pulse and holds both pulses: the test pulse is marked at the gap its name gives.
+  De-artifacted, a pair's waveform is its test pulse's, with one pulse at time 0. Lining a waveform up with the
+  artifact's template can have moved it by a sample or two (0.02 to 0.04 ms), so there time 0 is nominal.
+- More than 8 conditions are drawn in one hue from light to dark, in the order they are named and numbered
+  (`burstNoProbe_1` lightest). A long legend takes more columns, and the figure grows wider for them.
+- `rest` has no pulse and goes in a figure of its own, over its whole length. Its title does not say that a
+  contact stimulates, and its limits are from the largest value shown.
+- Nothing is averaged or combined: every line is one waveform of the table.
+- A protocol with no single pulse has no `single` to draw. preprocess_dbs makes its de-artifacted branch only
+  where a stand-in for the single is set (uh3002 uses `probe_19`, as her code does). Without one, draw the other
+  conditions from `branch="not_deartifacted"`.
 
 A figure function returns the figure and saves nothing. In a notebook the figure shows by itself at the end of its
 cell. Write `fig = plots.crosstalk_grid(...)`, since a bare call on a cell's last line shows it twice. In a script

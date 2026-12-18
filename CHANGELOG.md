@@ -49,6 +49,16 @@ Figures (2026-12-17):
   patient with two blocks at one depth and stimulating contact is refused
 - The count under a point of a patient panel is now a bare number in a row named once by an "n". It was "n = 7"
   under every point, which ran into its neighbor at six or seven depths
+- `plots.stage2_lead_grid(data, conditions)`: one stage 2 run on one lead, her 12 pairs laid out as the lead
+  (contact 8 at the top, contact 1 at the bottom) with a line per condition. The rows are the groups of her stage
+  2 figures. Unlike her layout the five rows always stay, so a pair is in the same spot in every figure, and
+  `c567-c234` has a place (a fourth column, there only when the table holds that pair). One patient, block, run,
+  branch and lead to a figure. Not de-artifacted, a pair's test pulse is marked at the gap in its name. The limits
+  come from each waveform's own response over the part shown, its own pulses left out, and a waveform that stops
+  inside the response window (a pulse of a burst, cut where the next pulse comes) has its last 1 ms left out.
+  Rest is drawn alone, over its whole length
+- A figure's title now stops before the legend beside the panels, and its lines are shortened until the widest
+  fits. A long title ran under the legend, and a title of uneven letters could still run off the figure
 - `crosstalk.crosstalk_clocks(paths)`: where each waveform was lined up (the block file's peaks, which count from
   the start of the window the artifact is looked for in, so only differences mean anything). Each channel has its
   own clock, so a single of one voice laid over a waveform that starts with the other has to be moved by the
