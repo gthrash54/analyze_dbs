@@ -634,8 +634,10 @@ def patient_lines(ax):
 
 
 def counts(ax):
-    #the "n = k" notes of a panel as {x position: text}
-    return {text.xy[0]: text.get_text() for text in ax.texts if text.get_gid() == "count"}
+    #the counts written at the foot of a panel as {x position: text}, with their one "n" checked on the way
+    held = {text.xy[0]: text.get_text() for text in ax.texts if text.get_gid() == "count"}
+    assert [text.get_text() for text in ax.texts if text.get_gid() == "count_name"] == (["n"] if held else [])
+    return held
 
 
 def test_draw_patient_lines_a_line_per_patient_and_the_mean():
@@ -691,7 +693,7 @@ def test_draw_patient_lines_a_missing_value_is_a_gap_not_a_zero():
     #the mean is over the patients that have a value: (122 + 123) / 2 and (131 + 132) / 2
     assert list(drawn["mean"].get_ydata()) == [112, 122.5, 131.5]
     #and the panel says how many that is where it isn't everyone
-    assert counts(ax) == {1: "n = 2", 2: "n = 2"}
+    assert counts(ax) == {1: "2", 2: "2"}
     #the counts get a band of their own under the values, so one never sits on a point: the values run from 111
     #to 132, so 16% of 21 below and 6% above
     assert ax.get_ylim() == pytest.approx((111 - 3.36, 132 + 1.26))
@@ -700,7 +702,7 @@ def test_draw_patient_lines_a_missing_value_is_a_gap_not_a_zero():
     ax = new_axes()
     drawn = plots.draw_patient_lines(ax, data, "condition", "rms")
     np.testing.assert_array_equal(drawn["mean"].get_ydata(), [np.nan, 122.5, 131.5])
-    assert counts(ax) == {0: "n = 0", 1: "n = 2", 2: "n = 2"}
+    assert counts(ax) == {0: "0", 1: "2", 2: "2"}
 
 
 def test_draw_patient_lines_one_value_per_patient():
@@ -812,13 +814,13 @@ def test_crosstalk_measure_grid_a_value_missing_keeps_its_place():
     fig = plots.crosstalk_measure_grid(m[~gone & ~nobody], "rms")
     ax = panel(fig, 0, 0, 4)
     np.testing.assert_array_equal(patient_lines(ax)[2].get_ydata(), [113, np.nan, 133])
-    assert counts(ax) == {1: "n = 2"}
+    assert counts(ax) == {1: "2"}
     #lead 1's panels share the band: its values run from 111 (p1, pair 1, single_1) to 433 (p3, pair 4, single_5)
     assert ax.get_ylim() == panel(fig, 0, 3, 4).get_ylim() == pytest.approx((111 - 0.16 * 322, 433 + 0.06 * 322))
     #the condition nobody has stays on the axis, empty: the other conditions don't move over
     ax = panel(fig, 1, 1, 4)
     np.testing.assert_array_equal(patient_lines(ax)[0].get_ydata(), [1211, 1221, np.nan])
-    assert counts(ax) == {2: "n = 0"}
+    assert counts(ax) == {2: "0"}
     assert counts(panel(fig, 1, 0, 4)) == {}
     ticks = [tick.get_text() for tick in panel(fig, 1, 1, 4).get_xticklabels()]
     assert ticks == ["single_1\nSTN fires", "single_2\nGPi fires", "single_5\nboth fire"]
@@ -829,7 +831,7 @@ def test_crosstalk_measure_grid_a_value_missing_keeps_its_place():
     #and the mean is the other two's: (1111 + 1113) / 2, and so on
     mean = next(line for line in panel(fig, 1, 0, 4).lines if line.get_gid() == "mean")
     assert list(mean.get_ydata()) == [1112, 1122, 1132]
-    assert counts(panel(fig, 1, 0, 4)) == {0: "n = 2", 1: "n = 2", 2: "n = 2"}
+    assert counts(panel(fig, 1, 0, 4)) == {0: "2", 1: "2", 2: "2"}
     assert counts(panel(fig, 0, 0, 4)) == {}
 
 
@@ -1925,3 +1927,475 @@ def test_burst_pages_close_their_figure_and_keep_their_own_look(monkeypatch):
     with pytest.raises(RuntimeError, match="the drawing broke"):
         plots.crosstalk_burst_hf_page(hf, "c6-c5")
     assert plt.get_fignums() == before and matplotlib.rcParams["font.size"] == size
+
+
+#the increment figures: one patient's waveforms depth by depth, and a measure across patients by depth
+
+LOWER_PAIR = {"stim2": (4, 3), "stim3": (2, 4), "stim4": (3, 2)} #the lower ring's pair a stim contact leaves to record
+STIM_SIZES = {"stim2": 1.0, "stim3": 0.5, "stim4": 0.25}
+DEPTH_SIZES = {"depth1": 1.0, "depth2": 2.0, "depth3": 3.0}
+INCREMENT_PAIR_SIZES = {**PAIR_SIZES, (4, 3): 0.1, (2, 4): 0.1, (3, 2): 0.1}
+HER_PAIRS = [(3, 2), (4, 3), (2, 4), (6, 5), (7, 6), (5, 7), (8, 567)] #her order: the columns of a figure
+CONTACTS = ["contact 2", "contact 3", "contact 4"]
+
+
+def increment_wave(depth="depth1", stim="stim2", pair=(6, 5), size=None, block=None, retake="", **labels):
+    """
+    One made-up increment waveform, as merge.increment_waveforms gives it: wave's shape (150 mV within 1 ms of the
+    pulse, then a response whose largest size is 0.10 * size, and 0.5 at 40 ms), with the increment table's labels
+    size: by default the depth's times the stim contact's times the pair's (DEPTH_SIZES, STIM_SIZES,
+    INCREMENT_PAIR_SIZES); labels: any label column to set another value in (study_id="s2", condition="burst_10")
+    """
+    size = DEPTH_SIZES[depth] * STIM_SIZES[stim] * INCREMENT_PAIR_SIZES[pair] if size is None else size
+    w = wave("single_1", "lead1", pair, size)
+    table = pd.DataFrame({"study_id": "s1", "stage": "stage1", "increment": 1, "depth": depth, "retake": retake,
+                          "block": f"increment1_{depth}" if block is None else block, "stim_contact": stim,
+                          "lead": "lead1", "branch": "deartifacted", "condition": "single",
+                          "channel": f"lead1_c{pair[0]}-lead1_c{pair[1]}", "target": "stn", "stimulating": True,
+                          "nave": 20, "time_ms": w["time_ms"].to_numpy(), "value_mV": w["value_mV"].to_numpy()})
+    return table.assign(**labels)
+
+
+def increment_table(depths=("depth1", "depth2", "depth3"), **kwargs):
+    #one patient's singles on the lead that stimulates: at each depth and stim contact, the lower ring's pair that
+    #contact leaves and the four pairs above it. 45 waveforms for three depths
+    return pd.concat([increment_wave(depth, stim, pair, **kwargs) for depth in depths for stim in STIM_SIZES
+                      for pair in [LOWER_PAIR[stim], *PAIRS]], ignore_index=True)
+
+
+def test_increment_grid_is_depth_by_channel():
+    data = increment_table()
+    fig = plots.increment_grid(data)
+    assert isinstance(fig, Figure) and len(fig.axes) == 21
+    assert [panel(fig, 0, k, 7).get_title() for k in range(7)] == ["c3-c2", "c4-c3", "c2-c4", "c6-c5", "c7-c6",
+                                                                   "c5-c7", "c8-c567"]
+    colors = {}
+    for r, depth in enumerate(DEPTH_SIZES):
+        assert panel(fig, r, 0, 7).get_ylabel() == f"depth {r + 1}\nmV" and panel(fig, r, 1, 7).get_ylabel() == ""
+        for k, pair in enumerate(HER_PAIRS):
+            ax = panel(fig, r, k, 7)
+            #a pair of the upper ring is recorded whichever contact stimulates. One of the lower ring only when
+            #the contact that isn't in it does
+            stims = [stim for stim in STIM_SIZES if pair in PAIRS or LOWER_PAIR[stim] == pair]
+            lines = traces(ax)
+            assert [line.get_label() for line in lines] == [stim.replace("stim", "contact ") for stim in stims]
+            for line, stim in zip(lines, stims):
+                mine = data[(data["depth"] == depth) & (data["stim_contact"] == stim)
+                            & (data["channel"] == f"lead1_c{pair[0]}-lead1_c{pair[1]}")]
+                np.testing.assert_array_equal(line.get_ydata(), mine["value_mV"].to_numpy())
+                np.testing.assert_array_equal(line.get_xdata(), mine["time_ms"].to_numpy())
+                colors.setdefault(line.get_label(), set()).add(line.get_color())
+            assert ax.get_xlim() == pytest.approx((-2, 25))
+            assert [line.get_xdata()[0] for line in marks(ax, "pulse")] == [0]
+    #a stim contact keeps its color in every panel, alone in it or not
+    assert list(colors) == ["contact 4", "contact 2", "contact 3"] #the order they are first met in: c3-c2 is stim4's
+    assert all(len(held) == 1 for held in colors.values()) and len(set.union(*colors.values())) == 3
+    legend = fig.legends[0]
+    assert [text.get_text() for text in legend.get_texts()] == CONTACTS
+    assert [handle.get_color() for handle in legend.legend_handles] == [colors[name].copy().pop() for name in CONTACTS]
+    assert legend.get_title().get_text() == "stimulating"
+    assert fig.get_suptitle() == "s1 increment 1, single: recorded on lead 1 (STN), the lead that stimulates"
+    assert fig.get_supxlabel() == "time after the pulse (ms)"
+
+
+def test_increment_grid_a_channel_shares_its_y_limits_down_the_depths():
+    data = increment_table()
+    #a column's limit is 10% over its largest response: depth 3 (3.0), the largest stim contact recorded on it and
+    #the pair's size, times 0.10. c3-c2 is recorded only when contact 4 stimulates (0.25), c4-c3 only with
+    #contact 2 (1.0), c2-c4 only with contact 3 (0.5), and both sizes of 0.1 are the lower ring's
+    largest = [3 * 0.25 * 0.1, 3 * 1.0 * 0.1, 3 * 0.5 * 0.1, 3 * 1.0, 3 * 0.5, 3 * 0.25, 3 * 0.75]
+    fig = plots.increment_grid(data)
+    for k, size in enumerate(largest):
+        for r in range(3):
+            assert panel(fig, r, k, 7).get_ylim() == pytest.approx((-0.11 * size, 0.11 * size))
+    joined = panel(fig, 0, 3, 7).get_shared_y_axes()
+    assert joined.joined(panel(fig, 0, 3, 7), panel(fig, 2, 3, 7))
+    assert not joined.joined(panel(fig, 0, 3, 7), panel(fig, 0, 4, 7))
+    #sharey="all": one limit for the figure, from c6-c5 at depth 3 (0.30). "none": every panel its own
+    fig = plots.increment_grid(data, sharey="all")
+    assert all(ax.get_ylim() == pytest.approx((-0.33, 0.33)) for ax in fig.axes)
+    fig = plots.increment_grid(data, sharey="none")
+    for r in range(3):
+        for k, size in enumerate(largest):
+            limit = 0.11 * size * (r + 1) / 3
+            assert panel(fig, r, k, 7).get_ylim() == pytest.approx((-limit, limit))
+    #limits given: one size or (low, high) for every panel, or one per channel
+    assert {ax.get_ylim() for ax in plots.increment_grid(data, ylim=0.5).axes} == {(-0.5, 0.5)}
+    assert {ax.get_ylim() for ax in plots.increment_grid(data, ylim=(-0.1, 0.3)).axes} == {(-0.1, 0.3)}
+    every = {"c3-c2": 1, "c4-c3": 2, "c2-c4": 3, "c6-c5": 4, "c7-c6": 5, "c5-c7": 6, "c8-c567": (-7, 8)}
+    fig = plots.increment_grid(data, ylim=every)
+    assert [panel(fig, 2, k, 7).get_ylim() for k in range(7)] == [(-1, 1), (-2, 2), (-3, 3), (-4, 4), (-5, 5),
+                                                                  (-6, 6), (-7, 8)]
+    del every["c5-c7"]
+    with pytest.raises(ValueError, match="no limit for c5-c7"):
+        plots.increment_grid(data, ylim=every)
+    with pytest.raises(ValueError, match="sharey"):
+        plots.increment_grid(data, sharey="row")
+
+
+def test_increment_grid_depths_go_by_their_numbers_or_as_asked():
+    #depth 10 comes after depth 2: by number, not by name
+    data = pd.concat([increment_wave(depth, size=size, block=depth) for depth, size in
+                      (("depth10", 1.0), ("depth2", 2.0), ("depth0", 3.0))], ignore_index=True)
+    fig = plots.increment_grid(data)
+    assert [ax.get_ylabel() for ax in fig.axes] == ["depth 0\nmV", "depth 2\nmV", "depth 10\nmV"]
+    assert all(ax.get_ylim() == pytest.approx((-0.33, 0.33)) for ax in fig.axes)
+    #depths picks and orders the rows, and only the depths drawn set a limit: without depth 0, depth 2's 0.20 does
+    fig = plots.increment_grid(data, depths=["depth10", "depth2"])
+    assert [ax.get_ylabel() for ax in fig.axes] == ["depth 10\nmV", "depth 2\nmV"]
+    assert all(ax.get_ylim() == pytest.approx((-0.22, 0.22)) for ax in fig.axes)
+    assert [traces(ax)[0].get_ydata().min() for ax in fig.axes] == pytest.approx([-0.10, -0.20]) #each row its depth
+    with pytest.raises(ValueError, match="no rows for depth7"):
+        plots.increment_grid(data, depths=["depth2", "depth7"])
+    with pytest.raises(ValueError, match="depth2 is asked for twice"):
+        plots.increment_grid(data, depths=["depth2", "depth2"])
+    #a depth with another kind of name keeps it, after the numbered ones
+    named = pd.concat([data, increment_wave("depth1", size=1.0).assign(depth="target", block="target")])
+    assert plots.increment_grid(named).axes[3].get_ylabel() == "target\nmV"
+
+
+def test_increment_grid_one_patient_one_lead_one_condition_one_take():
+    data = increment_table(depths=("depth1",))
+    for column, other in (("study_id", "s2"), ("stage", "stage2"), ("increment", 2), ("lead", "lead2"),
+                          ("branch", "not_deartifacted"), ("condition", "burst_10"), ("stimulating", False)):
+        with pytest.raises(ValueError, match=f"one {column}, and this table holds 2"):
+            plots.increment_grid(pd.concat([data, data.assign(**{column: other})]))
+    #a stim contact taken twice at one depth (two blocks hold it): its line would be two waveforms. The message
+    #names the blocks to pick from
+    again = increment_table(depths=("depth1",), block="increment1_depth1_v2", retake="v2")
+    with pytest.raises(ValueError, match="depth1 contact 2 has 2 blocks .increment1_depth1, increment1_depth1_v2."):
+        plots.increment_grid(pd.concat([data, again]))
+    with pytest.raises(ValueError, match="no rows"):
+        plots.increment_grid(data.iloc[:0])
+    for column in ("depth", "block", "time_ms", "value_mV", "stim_contact", "channel", "study_id"):
+        with pytest.raises(ValueError, match=f"no '{column}' column"):
+            plots.increment_grid(data.drop(columns=column))
+    #a label nobody filled in is refused, not drawn under "None"
+    for column in ("study_id", "condition"):
+        with pytest.raises(ValueError, match=f"the rows have no {column}"):
+            plots.increment_grid(data.assign(**{column: None}))
+    for column in ("stim_contact", "channel"): #every sample is a row: 15 waveforms of 1,222 samples here
+        with pytest.raises(ValueError, match=f"18330 rows have no {column}"):
+            plots.increment_grid(data.assign(**{column: None}))
+    with pytest.raises(ValueError, match="rows have no depth"):
+        plots.increment_grid(data.assign(depth=None))
+    with pytest.raises(ValueError, match="same time_ms more than once"): #the same rows twice: no label tells them apart
+        plots.increment_grid(pd.concat([data, data]))
+    #two depths with one number would be two rows both called depth 1
+    with pytest.raises(ValueError, match="depth01, depth1 have the same number"):
+        plots.increment_grid(pd.concat([data, data.assign(depth="depth01", block="increment1_depth01")]))
+    assert plt.get_fignums() == [] #none left open by a refusal
+    #either take alone is a figure, and the row says which block it is by what the block's name adds to its depth
+    assert plots.increment_grid(again).axes[0].get_ylabel() == "depth 1 (v2)\nmV"
+    fig = plots.increment_grid(data)
+    assert len(fig.axes) == 7 and fig.axes[0].get_ylabel() == "depth 1\nmV"
+    #a depth spread over two blocks that hold different stim contacts (the recording went on in a second file) is
+    #one row, and the row says which contacts come from the block named v2
+    spread = pd.concat([data[data["stim_contact"] == "stim2"], again[again["stim_contact"] != "stim2"]])
+    fig = plots.increment_grid(spread)
+    assert fig.axes[0].get_ylabel() == "depth 1\nv2: contact 3, contact 4\nmV"
+    assert [line.get_label() for line in traces(fig.axes[3])] == CONTACTS
+    #the name is read off the block, so a block that isn't marked as a retake still says what sets it apart
+    #(uh3001's increment1_depth3_c4, uh3019's increment1_depth5_moveDBS_target), with or without a retake column
+    noted = increment_table(depths=("depth1",), block="increment1_depth1_moveDBS_target")
+    assert plots.increment_grid(noted).axes[0].get_ylabel() == "depth 1 (moveDBS_target)\nmV"
+    assert plots.increment_grid(noted.drop(columns="retake")).axes[0].get_ylabel() == "depth 1 (moveDBS_target)\nmV"
+    contact = pd.concat([data[data["stim_contact"] != "stim4"],
+                         increment_table(depths=("depth1",), block="increment1_depth1_c4")
+                         .query("stim_contact == 'stim4'")])
+    assert plots.increment_grid(contact).axes[0].get_ylabel() == "depth 1\nc4: contact 4\nmV"
+    #a block named some other way goes by its retake mark, and by nothing when it has none
+    other = data.assign(block="monday")
+    assert plots.increment_grid(other).axes[0].get_ylabel() == "depth 1\nmV"
+    assert plots.increment_grid(other.assign(retake="v3")).axes[0].get_ylabel() == "depth 1 (v3)\nmV"
+
+
+def test_increment_grid_says_what_it_shows():
+    data = increment_table(depths=("depth1",))
+    #the lead that records while the other stimulates, another branch, a lead with no target, a title given
+    other = data.assign(stimulating=False, increment=2)
+    assert plots.increment_grid(other).get_suptitle() == ("s1 increment 2, single: recorded on lead 1 (STN) while "
+                                                          "the other lead stimulates")
+    raw = data.assign(branch="not_deartifacted")
+    assert plots.increment_grid(raw).get_suptitle() == ("s1 increment 1, single, not de-artifacted: recorded on "
+                                                        "lead 1 (STN), the lead that stimulates")
+    bare = data.drop(columns=["target", "stimulating", "stage"])
+    assert plots.increment_grid(bare).get_suptitle() == "s1 increment 1, single: recorded on lead 1"
+    assert plots.increment_grid(data, title="mine").get_suptitle() == "mine"
+    #a stim contact by any other name is drawn under it, in a color no known contact has
+    odd = pd.concat([data, increment_wave("depth1", "stim2", (6, 5), size=1.0).assign(stim_contact="ring")])
+    fig = plots.increment_grid(odd)
+    assert [text.get_text() for text in fig.legends[0].get_texts()] == [*CONTACTS, "ring"]
+    assert len({handle.get_color() for handle in fig.legends[0].legend_handles}) == 4
+    #xlim and panel_size are the caller's
+    fig = plots.increment_grid(data, xlim=(-1, 30), panel_size=(2.0, 1.0))
+    assert fig.axes[0].get_xlim() == (-1, 30) and fig.get_figheight() == pytest.approx(1.0 + 1.1)
+
+
+def test_increment_grid_a_missing_panel_says_so():
+    data = increment_table()
+    gone = (data["depth"] == "depth2") & (data["channel"] == "lead1_c6-lead1_c5")
+    fig = plots.increment_grid(data[~gone])
+    ax = panel(fig, 1, 3, 7)
+    assert traces(ax) == [] and [text.get_text() for text in ax.texts] == ["no waveform"]
+    assert ax.get_ylim() == pytest.approx((-0.33, 0.33)) and ax.get_xlim() == pytest.approx((-2, 25))
+    #a stim contact with no waveform in one panel: the others keep their colors there
+    gone = (data["depth"] == "depth1") & (data["stim_contact"] == "stim2") & (data["channel"] == "lead1_c7-lead1_c6")
+    fig = plots.increment_grid(data[~gone])
+    here = {line.get_label(): line.get_color() for line in traces(panel(fig, 0, 4, 7))}
+    full = {line.get_label(): line.get_color() for line in traces(panel(fig, 1, 4, 7))}
+    assert list(here) == ["contact 3", "contact 4"] and list(full) == CONTACTS
+    assert all(here[name] == full[name] for name in here)
+    #a panel whose waveforms are flat in the response window can't set a limit: with sharey="none" that is said
+    flat = data.copy()
+    flat.loc[(flat["depth"] == "depth1") & (flat["channel"] == "lead1_c6-lead1_c5")
+             & (flat["time_ms"] > 2), "value_mV"] = 0.0
+    assert panel(plots.increment_grid(flat), 0, 3, 7).get_ylim() == pytest.approx((-0.33, 0.33))
+    with pytest.raises(ValueError, match="depth1 c6-c5 has no response"):
+        plots.increment_grid(flat, sharey="none")
+    assert len(plt.get_fignums()) == 3
+
+
+def test_increment_grid_draws_a_pair_as_one_pulse_and_says_it_is_the_second():
+    #preprocess_dbs takes the single off a pair and moves the pair back by its gap, in both branches. So a pair's
+    #waveform has one pulse in it, its second, at time 0, and the gap in its name is not a time in the waveform.
+    #That is preprocess_dbs's doing and is checked there and on the real blocks. This checks only what the figure
+    #does with it: one pulse mark, no time taken from the name, and the axis says whose pulse time 0 is
+    data = pd.concat([increment_wave("depth1", stim, (6, 5), condition="paired_7.70_1") for stim in STIM_SIZES],
+                     ignore_index=True)
+    fig = plots.increment_grid(data)
+    ax = fig.axes[0]
+    assert [line.get_xdata()[0] for line in marks(ax, "pulse")] == [0.0]
+    assert ax.get_ylim() == pytest.approx((-0.11, 0.11)) and ax.get_xlim() == pytest.approx((-2, 25))
+    assert fig.get_supxlabel() == "time after the second pulse (ms)"
+    assert " ".join(fig.get_suptitle().split()) == ("s1 increment 1, paired_7.70_1: recorded on lead 1 (STN), the "
+                                                    "lead that stimulates")
+    assert plots.increment_grid(data.assign(condition="burst_10")).get_supxlabel() == "time after the pulse (ms)"
+
+
+def title_box(fig):
+    #where a figure's title is once it is drawn, in pixels
+    fig.canvas.draw()
+    return next(text for text in fig.texts if text.get_text() == fig.get_suptitle()).get_window_extent()
+
+
+def test_increment_figures_fit_their_title_on_a_narrow_figure():
+    #one column: the title is longer than the figure is wide, so it is broken into lines, every word kept
+    data = pd.concat([increment_wave("depth1", stim, (6, 5)) for stim in STIM_SIZES], ignore_index=True)
+    wide = "s1 increment 1, single: recorded on lead 1 (STN), the lead that stimulates"
+    for fig in (plots.increment_grid(data), plots.increment_grid(data, title=wide)):
+        assert "\n" in fig.get_suptitle() and " ".join(fig.get_suptitle().split()) == wide
+        box = title_box(fig)
+        assert 0 <= box.x0 and box.x1 <= fig.bbox.width
+    m = increment_measures()
+    m = m[m["channel"] == "lead1_c6-lead1_c5"]
+    fig = plots.increment_measure_grid(m, "rms")
+    assert " ".join(fig.get_suptitle().split()) == ("increment 1 rms, single: recorded on lead 1 (STN), the lead "
+                                                    "that stimulates. 3 patients")
+    box = title_box(fig)
+    assert "\n" in fig.get_suptitle() and 0 <= box.x0 and box.x1 <= fig.bbox.width
+    #a title that fits is left on one line
+    assert "\n" not in plots.increment_grid(increment_table(depths=("depth1",))).get_suptitle()
+    assert "\n" not in plots.increment_measure_grid(increment_measures(), "rms").get_suptitle()
+
+
+def test_increment_grid_closes_its_figure_and_keeps_the_callers_settings(monkeypatch):
+    data = increment_table(depths=("depth1",))
+    before, size = plt.get_fignums(), matplotlib.rcParams["font.size"]
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("the drawing broke")
+
+    monkeypatch.setattr(plots, "draw_waveforms", broken)
+    with pytest.raises(RuntimeError, match="the drawing broke"):
+        plots.increment_grid(data)
+    assert plt.get_fignums() == before and matplotlib.rcParams["font.size"] == size
+
+
+def increment_measures(patients=("p1", "p2", "p3"), depths=("depth1", "depth2", "depth3")):
+    """
+    A made-up increment measure table, one row per (patient, depth, stim contact, channel), as the release's
+    erna_mV.csv has them for one increment, recording lead, branch and condition (the lead that stimulates):
+        rms = patient number + 10 * depth number + 100 * stim contact number + 1000 * the pair's place in her order
+    so for 3 patients the mean over patients is the middle patient's value
+    """
+    rows = []
+    for p, patient in enumerate(patients, start=1):
+        for depth in depths:
+            for stim in STIM_SIZES:
+                for pair in [LOWER_PAIR[stim], *PAIRS]:
+                    rows.append({"study_id": patient, "stage": "stage1", "increment": 1, "depth": depth,
+                                 "retake": np.nan, "block": f"increment1_{depth}", "stim_contact": stim,
+                                 "lead": "lead1", "branch": "deartifacted", "condition": "single",
+                                 "channel": f"lead1_c{pair[0]}-lead1_c{pair[1]}", "target": "stn",
+                                 "stimulating": True, "nave": 20,
+                                 "rms": float(p + 10 * int(depth[5:]) + 100 * int(stim[4:])
+                                              + 1000 * (HER_PAIRS.index(pair) + 1)),
+                                 "n_peaks": float(depth[5:])})
+    return pd.DataFrame(rows)
+
+
+def test_increment_measure_grid_is_stim_contact_by_pair():
+    m = increment_measures()
+    fig = plots.increment_measure_grid(m, "rms")
+    assert len(fig.axes) == 21
+    for r, stim in enumerate((2, 3, 4)):
+        for k, pair in enumerate(HER_PAIRS):
+            ax = panel(fig, r, k, 7)
+            if pair in PAIRS or LOWER_PAIR[f"stim{stim}"] == pair:
+                lines = patient_lines(ax)
+                assert [line.get_label() for line in lines] == ["p1", "p2", "p3"]
+                base = 100 * stim + 1000 * (k + 1)
+                for p, line in enumerate(lines, start=1):
+                    assert list(line.get_xdata()) == [0, 1, 2]
+                    assert list(line.get_ydata()) == [base + p + 10, base + p + 20, base + p + 30]
+                mean, = marks(ax, "mean")
+                assert list(mean.get_ydata()) == [base + 12, base + 22, base + 32]
+                assert [text.get_text() for text in ax.texts] == []
+            else: #a lower-ring pair with the contact in it stimulating: not recorded
+                assert len(ax.lines) == 0 and [text.get_text() for text in ax.texts] == ["no values"]
+            assert list(ax.get_xticks()) == [0, 1, 2] and ax.get_xlim() == (-0.7, 2.7)
+    assert [panel(fig, 0, k, 7).get_title() for k in range(7)] == ["c3-c2", "c4-c3", "c2-c4", "c6-c5", "c7-c6",
+                                                                   "c5-c7", "c8-c567"]
+    assert [panel(fig, r, 0, 7).get_ylabel() for r in range(3)] == [f"stim contact {n}\nrms" for n in (2, 3, 4)]
+    assert [tick.get_text() for tick in panel(fig, 2, 0, 7).get_xticklabels()] == ["1", "2", "3"]
+    assert fig.get_supxlabel() == "depth"
+    assert fig.get_suptitle() == ("increment 1 rms, single: recorded on lead 1 (STN), the lead that stimulates. "
+                                  "3 patients")
+    #a patient keeps its color in every panel, and the legend names the patients and the mean
+    colors = [[line.get_color() for line in patient_lines(ax)] for ax in fig.axes if patient_lines(ax)]
+    assert all(c == colors[0] for c in colors) and len(set(colors[0])) == 3
+    assert [text.get_text() for text in fig.legends[0].get_texts()] == ["p1", "p2", "p3", MEAN_LABEL]
+    #a stim contact's panels share their y axis, so the pairs compare along a row. The contacts don't
+    assert panel(fig, 0, 3, 7).get_ylim() == panel(fig, 0, 6, 7).get_ylim()
+    assert panel(fig, 0, 3, 7).get_ylim() != panel(fig, 1, 3, 7).get_ylim()
+    assert panel(fig, 0, 3, 7).get_shared_y_axes().joined(panel(fig, 0, 3, 7), panel(fig, 0, 6, 7))
+    assert not panel(fig, 0, 3, 7).get_shared_y_axes().joined(panel(fig, 0, 3, 7), panel(fig, 1, 3, 7))
+    fig = plots.increment_measure_grid(m, "rms", sharey="none")
+    assert panel(fig, 0, 3, 7).get_ylim() != panel(fig, 0, 6, 7).get_ylim()
+
+
+def test_increment_measure_grid_picks_and_says():
+    m = increment_measures(depths=("depth10", "depth2", "depth0"))
+    #depths go by their numbers, or as asked
+    fig = plots.increment_measure_grid(m, "n_peaks")
+    assert [tick.get_text() for tick in fig.axes[-1].get_xticklabels()] == ["0", "2", "10"]
+    assert list(patient_lines(panel(fig, 0, 3, 7))[0].get_ydata()) == [0, 2, 10]
+    assert panel(fig, 0, 0, 7).get_ylabel() == "stim contact 2\nn_peaks"
+    fig = plots.increment_measure_grid(m, "n_peaks", depths=["depth10", "depth0"], ylabel="peaks", title="mine")
+    assert [tick.get_text() for tick in fig.axes[-1].get_xticklabels()] == ["10", "0"]
+    assert list(patient_lines(panel(fig, 0, 3, 7))[0].get_ydata()) == [10, 0]
+    assert panel(fig, 1, 0, 7).get_ylabel() == "stim contact 3\npeaks" and fig.get_suptitle() == "mine"
+    #a table cut down to the upper ring's pairs is a grid of those
+    upper = m[m["channel"].map(plots.pair_name).isin(["c6-c5", "c7-c6", "c5-c7", "c8-c567"])]
+    fig = plots.increment_measure_grid(upper, "rms")
+    assert len(fig.axes) == 12 and [panel(fig, 0, k, 4).get_title() for k in range(4)] == ["c6-c5", "c7-c6", "c5-c7",
+                                                                                           "c8-c567"]
+    #where the patients' leads sit in different targets, the title counts them, so a mean isn't read as one target's
+    mixed = m.assign(target=m["study_id"].map({"p1": "stn", "p2": "stn", "p3": "gpi"}))
+    assert plots.increment_measure_grid(mixed, "rms").get_suptitle() == (
+        "increment 1 rms, single: recorded on lead 1 (GPi in 1 patient, STN in 2), the lead that stimulates. "
+        "3 patients")
+    blank = m.assign(target=m["study_id"].map({"p1": "stn", "p2": "stn", "p3": None}))
+    assert plots.increment_measure_grid(blank, "rms").get_suptitle() == (
+        "increment 1 rms, single: recorded on lead 1 (STN in 2 patients, no target given for 1), the lead that "
+        "stimulates. 3 patients")
+    other = m.assign(stimulating=False, branch="not_deartifacted", increment=2).drop(columns="target")
+    assert plots.increment_measure_grid(other, "rms").get_suptitle() == (
+        "increment 2 rms, single, not de-artifacted: recorded on lead 1 while the other lead stimulates. 3 patients")
+    #colors: a dict picks patients out, and more than 8 patients are all one gray
+    fig = plots.increment_measure_grid(m, "rms", colors={"p2": "red"})
+    assert [line.get_color() for line in patient_lines(panel(fig, 0, 3, 7))] == [plots.PATIENT_COLOR, "red",
+                                                                                 plots.PATIENT_COLOR]
+    assert [text.get_text() for text in fig.legends[0].get_texts()] == ["p2", "another patient", MEAN_LABEL]
+    many = increment_measures(patients=[f"p{n}" for n in range(1, 10)], depths=("depth1",))
+    fig = plots.increment_measure_grid(many, "rms")
+    assert {line.get_color() for line in patient_lines(panel(fig, 0, 3, 7))} == {plots.PATIENT_COLOR}
+    assert [text.get_text() for text in fig.legends[0].get_texts()] == ["a patient", MEAN_LABEL]
+
+
+def test_increment_measure_grid_a_value_missing_keeps_its_place():
+    m = increment_measures()
+    #p3 has no value at depth 2 on c6-c5 with contact 2 (NaN: not measured), and no row at all at depth 3 there
+    here = (m["study_id"] == "p3") & (m["stim_contact"] == "stim2") & (m["channel"] == "lead1_c6-lead1_c5")
+    m.loc[here & (m["depth"] == "depth2"), "rms"] = np.nan
+    m = m[~(here & (m["depth"] == "depth3"))]
+    fig = plots.increment_measure_grid(m, "rms")
+    ax = panel(fig, 0, 3, 7)
+    line = patient_lines(ax)[2]
+    assert line.get_label() == "p3" and line.get_ydata()[0] == 4213 and np.isnan(line.get_ydata()[1:]).all()
+    #the mean is over the patients with a value: p1 and p2, 4221.5 and 4231.5, and the panel says how many
+    mean, = marks(ax, "mean")
+    assert list(mean.get_ydata()) == [4212, 4221.5, 4231.5]
+    assert counts(ax) == {1: "2", 2: "2"} and counts(panel(fig, 0, 4, 7)) == {}
+    #a depth nobody has a value at in one panel keeps its place on the axis
+    m.loc[(m["depth"] == "depth1") & (m["stim_contact"] == "stim3") & (m["channel"] == "lead1_c7-lead1_c6"),
+          "rms"] = np.nan
+    fig = plots.increment_measure_grid(m, "rms")
+    ax = panel(fig, 1, 4, 7)
+    assert np.isnan(marks(ax, "mean")[0].get_ydata()[0]) and counts(ax) == {0: "0"}
+    assert [tick.get_text() for tick in panel(fig, 2, 4, 7).get_xticklabels()] == ["1", "2", "3"]
+
+
+def test_increment_measure_grid_counts_have_room_at_seven_depths():
+    #drawn for real, at the size the figure is made: 12 patients over 7 depths, and on c6-c5 with contact 2 one
+    #patient has no value at any depth, so every depth says 11. The numbers stand clear of each other, and the "n"
+    #that names their row sits between the panel's left edge and the first of them
+    m = increment_measures(patients=[f"p{n:02d}" for n in range(1, 13)], depths=[f"depth{n}" for n in range(7)])
+    m = m[~((m["study_id"] == "p12") & (m["stim_contact"] == "stim2") & (m["channel"] == "lead1_c6-lead1_c5"))]
+    fig = plots.increment_measure_grid(m, "rms")
+    ax = panel(fig, 0, 3, 7)
+    assert counts(ax) == {k: "11" for k in range(7)}
+    fig.canvas.draw()
+    boxes = [text.get_window_extent() for text in ax.texts if text.get_gid() == "count"]
+    assert all(boxes[k].x1 < boxes[k + 1].x0 for k in range(len(boxes) - 1)) #no count runs into the next
+    name = next(text for text in ax.texts if text.get_gid() == "count_name").get_window_extent()
+    assert ax.get_window_extent().x0 <= name.x0 and name.x1 < boxes[0].x0
+    #and a count stays under the lowest point of all the panels that share its y axis (the stim contact's row)
+    row = [panel(fig, 0, k, 7) for k in range(7)]
+    lowest = min(other.transData.transform((x, y))[1] for other in row for line in other.lines
+                 for x, y in zip(line.get_xdata(), line.get_ydata()) if np.isfinite(y))
+    assert max(box.y1 for box in boxes) < lowest - 2
+
+
+def test_increment_measure_grid_refuses():
+    m = increment_measures()
+    for column, other in (("stage", "stage2"), ("increment", 2), ("lead", "lead2"), ("branch", "not_deartifacted"),
+                          ("condition", "burst_10"), ("stimulating", False)):
+        with pytest.raises(ValueError, match=f"one {column}, and this table holds 2"):
+            plots.increment_measure_grid(pd.concat([m, m.assign(**{column: other})]), "rms")
+    #a depth taken twice by one patient. The message names the two blocks, and how many more cases there are
+    again = m[(m["study_id"] == "p2") & (m["depth"] == "depth2")].assign(retake="v2", block="increment1_depth2_v2")
+    with pytest.raises(ValueError, match=r"p2 depth2 contact 2 has 2 blocks \(increment1_depth2, "
+                                         r"increment1_depth2_v2\), and 2 more like it"):
+        plots.increment_measure_grid(pd.concat([m, again]), "rms")
+    #also when the second take holds other channels than the first, so that no point would have two rows: one
+    #contact's panels would mix the two takes
+    here = (m["study_id"] == "p2") & (m["depth"] == "depth2") & (m["stim_contact"] == "stim3")
+    mixed = m.copy()
+    mixed.loc[here & (m["channel"] == "lead1_c6-lead1_c5"), "block"] = "increment1_depth2_v2"
+    with pytest.raises(ValueError, match=r"p2 depth2 contact 3 has 2 blocks \(increment1_depth2, "
+                                         r"increment1_depth2_v2\): a patient's values"):
+        plots.increment_measure_grid(mixed, "rms")
+    #a depth spread over two blocks with different stim contacts is one take of each, and is drawn
+    spread = m.copy()
+    spread.loc[(m["depth"] == "depth2") & (m["stim_contact"] == "stim4"), "block"] = "increment1_depth2_v2"
+    assert len(plots.increment_measure_grid(spread, "rms").axes) == 21
+    plt.close("all")
+    #with no block column only two rows for one point can be seen, and the message names what tells them apart
+    with pytest.raises(ValueError, match="p2 has 2 rows at depth 'depth2', which differ in 'retake'"):
+        plots.increment_measure_grid(pd.concat([m, again]).drop(columns="block"), "rms")
+    with pytest.raises(ValueError, match="depth01, depth1 have the same number"):
+        plots.increment_measure_grid(pd.concat([m, m[m["depth"] == "depth1"].assign(depth="depth01")]), "rms")
+    for wrong, said in [((m.iloc[:0], "rms"), "no rows"), ((m, "coastline"), "'coastline'"),
+                        ((m.drop(columns="stim_contact"), "rms"), "'stim_contact'"),
+                        ((m.assign(study_id=None), "rms"), "no study_id"),
+                        ((m.assign(rms="big"), "rms"), "isn't a number")]:
+        with pytest.raises(ValueError, match=said):
+            plots.increment_measure_grid(*wrong)
+    for wrong, said in [({"depths": ["depth9"]}, "no rows for depth9"), ({"depths": ["depth1", "depth1"]}, "twice"),
+                        ({"depths": []}, "no depth"), ({"sharey": "all"}, "sharey"),
+                        ({"colors": {"p1": "no such color"}}, "not a color")]:
+        with pytest.raises(ValueError, match=said):
+            plots.increment_measure_grid(m, "rms", **wrong)
+    assert plt.get_fignums() == [] #none left open by a refusal
