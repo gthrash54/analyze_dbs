@@ -2814,3 +2814,343 @@ def test_stage2_lead_grid_refuses(monkeypatch):
     assert plt.get_fignums() == []
     plots.stage2_lead_grid(data)
     assert dict(matplotlib.rcParams) == before #the caller's settings are as they were
+
+
+#the heatmaps: a row of color per waveform, and the stage 2 lead laid out with one in every panel
+
+def heat(ax):
+    #the heatmap of a panel: the mesh, and its values as (rows, times) with the cells that hold no sample masked
+    mesh, = [c for c in ax.collections if c.get_gid() == "heat"]
+    return mesh, np.ma.masked_invalid(np.ma.asarray(mesh.get_array(), float))
+
+
+def probes(pairs=("c5-c6",), numbers=(1, 2, 3), **kwargs):
+    #probes on the pairs asked for: probe k is k times its pair's size, so every row of a heatmap is its own
+    return pd.concat([stage2_wave(pair, f"probe_{k}", size=STAGE2_SIZES[pair] * k, **kwargs)
+                      for pair in pairs for k in numbers], ignore_index=True)
+
+
+def test_draw_heatmap_a_row_per_waveform():
+    data = probes()
+    ax = new_axes()
+    mesh = plots.draw_heatmap(ax, data, xlim=(-1, 25), vlim=0.5)
+    found, array = heat(ax)
+    assert found is mesh
+    #a row per condition in the order of the table, the first at the bottom, and a column per sample shown
+    one = data[(data["condition"] == "probe_1") & data["time_ms"].between(-1, 25)]
+    t = one["time_ms"].to_numpy()
+    step = 1000 / FS
+    assert array.shape == (3, len(t)) and not np.ma.getmaskarray(array).any()
+    for row, k in enumerate((1, 2, 3)):
+        mine = data[(data["condition"] == f"probe_{k}") & data["time_ms"].between(-1, 25)]
+        np.testing.assert_array_equal(array[row], mine["value_mV"])
+    corners = mesh.get_coordinates()
+    assert corners.shape == (4, len(t) + 1, 2)
+    np.testing.assert_allclose(corners[:, 0, 1], [-0.5, 0.5, 1.5, 2.5]) #row k is centered on y = k
+    #a cell is centered on its sample: the first starts half a step before the first sample shown
+    assert corners[0, 0, 0] == pytest.approx(t[0] - step / 2) and corners[0, -1, 0] == pytest.approx(t[-1] + step / 2)
+    assert mesh.get_clim() == (-0.5, 0.5) and mesh.get_cmap().name == "RdBu_r"
+    assert ax.get_xlim() == (-1, 25) and ax.get_ylim() == (-0.5, 2.5)
+    assert [m.get_xdata()[0] for m in marks(ax, "pulse")] == [0.0]
+    assert list(ax.get_yticks()) == [0, 1, 2]
+    assert [label.get_text() for label in ax.get_yticklabels()] == ["probe_1", "probe_2", "probe_3"]
+    assert ax.get_xlabel() == "time after the pulse (ms)"
+    #the rows asked for, in the order asked, named as asked, with limits given as (low, high)
+    ax = new_axes()
+    mesh = plots.draw_heatmap(ax, data, order=["probe_3", "probe_1"], labels={"probe_3": "third"}, vlim=(-1, 2),
+                              xlim=(-1, 25), xlabel=None)
+    array = heat(ax)[1]
+    np.testing.assert_array_equal(array[0], data[(data["condition"] == "probe_3")
+                                                  & data["time_ms"].between(-1, 25)]["value_mV"])
+    assert array.shape[0] == 2 and mesh.get_clim() == (-1, 2) and ax.get_xlabel() == ""
+    assert [label.get_text() for label in ax.get_yticklabels()] == ["third", "probe_1"]
+    #with no limits given they are the panel's own: 10% over the largest response, 0.10 * 2 * 3 for probe 3
+    ax = new_axes()
+    assert plots.draw_heatmap(ax, data).get_clim() == pytest.approx((-0.66, 0.66))
+
+
+def test_draw_heatmap_rows_of_different_length_and_rows_with_no_waveform():
+    #a pulse of a burst stops at 7.7 ms: its row is blank from there on, and blank is not zero
+    data = probes()
+    short = data[(data["condition"] != "probe_2") | (data["time_ms"] <= 7.7)]
+    ax = new_axes()
+    plots.draw_heatmap(ax, short, xlim=(-1, 25), vlim=1)
+    array = heat(ax)[1]
+    t = data[(data["condition"] == "probe_1") & data["time_ms"].between(-1, 25)]["time_ms"].to_numpy()
+    blank = np.ma.getmaskarray(array)
+    assert not blank[0].any() and not blank[2].any()
+    np.testing.assert_array_equal(blank[1], t > 7.7)
+    assert matplotlib.colors.to_hex(heat(ax)[0].get_cmap().get_bad()) == matplotlib.colors.to_hex(plots.NO_DATA_COLOR)
+    #rows: every row of the panel, more than the table holds. probe_4 has no waveform and its row stays blank, so
+    #the rows of two panels line up when one of them lacks a condition
+    ax = new_axes()
+    plots.draw_heatmap(ax, data, rows=["probe_1", "probe_2", "probe_3", "probe_4"], xlim=(-1, 25), vlim=1)
+    array = heat(ax)[1]
+    assert array.shape[0] == 4 and np.ma.getmaskarray(array)[3].all() and not np.ma.getmaskarray(array)[:3].any()
+    assert [label.get_text() for label in ax.get_yticklabels()] == ["probe_1", "probe_2", "probe_3", "probe_4"]
+    #many rows: at most 8 are named, evenly spread from the first
+    many = probes(numbers=range(1, 20))
+    ax = new_axes()
+    plots.draw_heatmap(ax, many, labels={f"probe_{k}": str(k) for k in range(1, 20)}, vlim=1)
+    assert [label.get_text() for label in ax.get_yticklabels()] == ["1", "4", "7", "10", "13", "16", "19"]
+    assert list(ax.get_yticks()) == [0, 3, 6, 9, 12, 15, 18]
+
+
+def test_draw_heatmap_marks_a_rows_own_pulse():
+    #pairs that still hold both pulses: each row's second pulse is marked on that row only, at its gap
+    two = pd.concat([stage2_wave("c5-c6", "pair_isi5", branch="not_deartifacted", second_ms=5.0),
+                     stage2_wave("c5-c6", "pair_isi12", branch="not_deartifacted", second_ms=12.0)])
+    ax = new_axes()
+    plots.draw_heatmap(ax, two, xlim=(-1, 37), vlim=1, row_pulses_ms={"pair_isi5": 5.0, "pair_isi12": 12.0})
+    drawn = {(m.get_xdata()[0], tuple(m.get_ydata())) for m in marks(ax, "row pulse")}
+    assert drawn == {(5.0, (-0.5, 0.5)), (12.0, (0.5, 1.5))}
+    assert [m.get_xdata()[0] for m in marks(ax, "pulse")] == [0.0]
+    with pytest.raises(ValueError, match="pair_isi8"): #a pulse for a row that isn't drawn
+        plots.draw_heatmap(ax, two, vlim=1, row_pulses_ms={"pair_isi8": 8.0})
+
+
+def test_draw_heatmap_is_gray_to_the_edge_of_the_window_where_no_row_has_a_sample():
+    #every row stops at 7.7 ms (the first pulses of a burst): from there to 25 ms the panel is gray, not white
+    data = probes()
+    short = data[data["time_ms"] <= 7.7]
+    ax = new_axes()
+    mesh = plots.draw_heatmap(ax, short, xlim=(-1, 25), vlim=1)
+    array = heat(ax)[1]
+    step = 1000 / FS
+    corners = mesh.get_coordinates()
+    assert corners[0, 0, 0] <= -1 and corners[0, -1, 0] >= 25
+    assert corners[0, -1, 0] - 25 < step and -1 - corners[0, 0, 0] < step
+    centers = (corners[0, :-1, 0] + corners[0, 1:, 0]) / 2
+    np.testing.assert_array_equal(np.ma.getmaskarray(array), np.tile(centers > 7.7, (3, 1)))
+    #the samples that are there sit in their own cells
+    for row, k in enumerate((1, 2, 3)):
+        mine = short[(short["condition"] == f"probe_{k}") & short["time_ms"].between(-1, 25)]
+        np.testing.assert_array_equal(array[row].compressed(), mine["value_mV"])
+    #and the same before the first sample: a window from -1.5 ms where the waveforms start at -1 ms
+    late = data[data["time_ms"] >= -1]
+    ax = new_axes()
+    mesh = plots.draw_heatmap(ax, late, xlim=(-1.5, 25), vlim=1)
+    assert mesh.get_coordinates()[0, 0, 0] <= -1.5
+    assert np.ma.getmaskarray(heat(ax)[1])[:, 0].all()
+
+
+def test_draw_heatmap_limits_leave_out_the_end_of_a_waveform_cut_inside_the_response_window():
+    #a pulse of a burst stops at 7.7 ms, where the next pulse comes, and its last samples already swing. With the
+    #limits left to it, the last 1 ms of such a row is left out: the largest left is 0.08 * 2 * 3 (probe 3, 5-6 ms)
+    data = probes()
+    short = data[data["time_ms"] <= 7.7].copy()
+    short.loc[short["time_ms"] > 7.2, "value_mV"] = 1.5
+    ax = new_axes()
+    assert plots.draw_heatmap(ax, short, xlim=(-1, 25)).get_clim() == pytest.approx((-0.528, 0.528))
+    #a row that runs past the window keeps its end: its swing at 7.5 ms counts
+    swing = data.copy()
+    swing.loc[swing["time_ms"].between(7.2, 7.7), "value_mV"] = 1.5
+    ax = new_axes()
+    assert plots.draw_heatmap(ax, swing, xlim=(-1, 25)).get_clim() == pytest.approx((-1.65, 1.65))
+
+
+def test_draw_heatmap_orders_numbered_rows_by_their_numbers():
+    #probe_10 comes after probe_2, whatever order the table has them in
+    data = probes(numbers=(10, 2, 1))
+    ax = new_axes()
+    plots.draw_heatmap(ax, data, vlim=1)
+    assert [label.get_text() for label in ax.get_yticklabels()] == ["probe_1", "probe_2", "probe_10"]
+    np.testing.assert_array_equal(heat(ax)[1][2].compressed(),
+                                  data[(data["condition"] == "probe_10") & data["time_ms"].between(*plots.XLIM_MS)]
+                                  ["value_mV"])
+
+
+def test_draw_heatmap_refuses():
+    data = probes()
+    ax = new_axes()
+    #a row with twice the time step of the others sits on the grid but leaves every other cell empty: refused
+    coarse = data[(data["condition"] != "probe_2") | (np.arange(len(data)) % 2 == 0)]
+    with pytest.raises(ValueError, match=r"probe_2 is not on the time grid"):
+        plots.draw_heatmap(ax, coarse, vlim=1)
+    #rows that are not on one time grid can't share columns
+    moved = data.assign(time_ms=np.where(data["condition"] == "probe_2", data["time_ms"] + 0.3 * 1000 / FS,
+                                         data["time_ms"]))
+    with pytest.raises(ValueError, match=r"probe_[12] is not on the time grid of probe_[12] \(a sample every 0.04"):
+        plots.draw_heatmap(ax, moved, vlim=1)
+    #one waveform by itself, sampled unevenly: every other sample a quarter of a step late
+    one = data[data["condition"] == "probe_1"]
+    uneven = one.assign(time_ms=one["time_ms"] + np.where(np.arange(len(one)) % 2, 0.25 * 1000 / FS, 0))
+    with pytest.raises(ValueError, match=r"probe_1 is not on the time grid \(a sample every"):
+        plots.draw_heatmap(ax, uneven, vlim=1)
+    with pytest.raises(ValueError, match="no samples between 60 and 70 ms"):
+        plots.draw_heatmap(ax, data, xlim=(60, 70), vlim=1)
+    with pytest.raises(ValueError, match="ylim must be|vlim must be"):
+        plots.draw_heatmap(ax, data, vlim=0)
+    with pytest.raises(ValueError, match="asked for twice"):
+        plots.draw_heatmap(ax, data, order=["probe_1", "probe_1"], vlim=1)
+    with pytest.raises(ValueError, match="probe_9"): #a row to draw that the table doesn't hold
+        plots.draw_heatmap(ax, data, order=["probe_9"], vlim=1)
+    with pytest.raises(ValueError, match="probe_3.*not one of the rows"): #drawn, and not among the panel's rows
+        plots.draw_heatmap(ax, data, rows=["probe_1", "probe_2"], vlim=1)
+    with pytest.raises(ValueError, match="same time_ms more than once"): #a row that is two waveforms
+        plots.draw_heatmap(ax, pd.concat([data, data]), vlim=1)
+    assert list(ax.collections) == [] and list(ax.lines) == [] #nothing is drawn by a refusal
+
+
+def test_stage2_lead_heatmap_lays_the_pairs_out_as_the_lead():
+    #all 12 pairs of the lead that doesn't stimulate, three probes: a heatmap at each pair's place, a row per probe
+    data = probes(tuple(STAGE2_PLACES), lead="lead2")
+    fig = plots.stage2_lead_heatmap(data)
+    panels = {ax.get_title(): ax for ax in fig.axes if ax.get_label() != "<colorbar>"}
+    assert sorted(panels) == sorted(STAGE2_PLACES)
+    for pair, where in STAGE2_PLACES.items():
+        ax = panels[pair]
+        assert place(ax) == (where, (5, 4))
+        mesh, array = heat(ax)
+        first, second = pair.split("-")
+        for row, k in enumerate((1, 2, 3)): #probe 1 at the bottom
+            mine = data[(data["channel"] == f"lead2_{first}-lead2_{second}") & (data["condition"] == f"probe_{k}")
+                        & data["time_ms"].between(-1, 25)]
+            np.testing.assert_array_equal(array[row], mine["value_mV"])
+        #one color scale for the figure, 10% over the largest response: c1-c234 (12), probe 3, 0.10 * 12 * 3
+        assert mesh.get_clim() == pytest.approx((-3.96, 3.96))
+        assert ax.get_xlim() == pytest.approx((-1, 25))
+        assert [m.get_xdata()[0] for m in marks(ax, "pulse")] == [0.0]
+    #one color bar for the figure, in mV
+    bars = [ax for ax in fig.axes if ax.get_label() == "<colorbar>"]
+    assert len(bars) == 1 and bars[0].get_ylabel() == "mV"
+    #the rows are named on the first panel of each row of the lead, by their numbers, and the title says which way up
+    assert [label.get_text() for label in panels["c5-c6"].get_yticklabels()] == ["1", "2", "3"]
+    assert panels["c5-c6"].yaxis.get_tick_params()["labelleft"]
+    assert not panels["c6-c7"].yaxis.get_tick_params()["labelleft"]
+    assert panels["c5-c6"].get_ylabel() == "dorsal ring" and panels["c6-c7"].get_ylabel() == ""
+    assert panels["c1-c234"].xaxis.get_tick_params()["labelbottom"]
+    assert not panels["c6-c7"].xaxis.get_tick_params()["labelbottom"]
+    assert said(fig) == ("s1 stage 2, dbs1_3: contact 3 of lead 1 stimulates. 3 conditions, probe_1 at the bottom "
+                         "to probe_3 at the top, recorded on lead 2 while lead 1 stimulates")
+    assert fig.get_supxlabel() == "time after the pulse (ms)"
+    #the lead that stimulates: seven pairs, three columns, the places kept
+    fig = plots.stage2_lead_heatmap(probes(tuple(WITHOUT_3)))
+    panels = {ax.get_title(): ax for ax in fig.axes if ax.get_label() != "<colorbar>"}
+    assert sorted(panels) == sorted(WITHOUT_3)
+    assert all(place(ax) == (STAGE2_PLACES[pair], (5, 3)) for pair, ax in panels.items())
+    assert heat(panels["c4-c2"])[0].get_clim() == pytest.approx((-3.63, 3.63)) #c4-c2 (11), probe 3
+
+
+def test_stage2_lead_heatmap_scales_and_rows():
+    data = probes(tuple(WITHOUT_3))
+    #share="none": each panel its own scale, 0.10 * its size * 3 and 10% over, and a color bar each
+    fig = plots.stage2_lead_heatmap(data, share="none")
+    panels = {ax.get_title(): ax for ax in fig.axes if ax.get_label() != "<colorbar>"}
+    for pair, ax in panels.items():
+        assert heat(ax)[0].get_clim() == pytest.approx((-0.33 * STAGE2_SIZES[pair], 0.33 * STAGE2_SIZES[pair]))
+    assert len([ax for ax in fig.axes if ax.get_label() == "<colorbar>"]) == 7
+    #limits given, and the window: the scale follows what is shown (to 8 ms the 5 to 6 ms response, 0.08 * 11 * 3)
+    assert heat(plots.stage2_lead_heatmap(data, vlim=0.5).axes[0])[0].get_clim() == (-0.5, 0.5)
+    assert heat(plots.stage2_lead_heatmap(data, vlim=(-0.2, 0.4)).axes[0])[0].get_clim() == (-0.2, 0.4)
+    short = plots.stage2_lead_heatmap(data, xlim=(-1, 8))
+    assert heat(short.axes[0])[0].get_clim() == pytest.approx((-2.904, 2.904))
+    assert short.axes[0].get_xlim() == pytest.approx((-1, 8))
+    #the conditions asked for, in the order asked (the first at the bottom). A name given is used, and a row with
+    #none keeps its number
+    fig = plots.stage2_lead_heatmap(data, ["probe_3", "probe_1"], labels={"probe_3": "last"})
+    panels = {ax.get_title(): ax for ax in fig.axes if ax.get_label() != "<colorbar>"}
+    assert [label.get_text() for label in panels["c8-c567"].get_yticklabels()] == ["last", "1"]
+    assert said(fig).split(". ")[1].startswith("2 conditions, probe_3 at the bottom to probe_1 at the top")
+    np.testing.assert_array_equal(heat(panels["c5-c6"])[1][0],
+                                  data[(data["channel"] == "lead1_c5-lead1_c6") & (data["condition"] == "probe_3")
+                                       & data["time_ms"].between(-1, 25)]["value_mV"])
+    #a pair that lacks a condition keeps its row, blank, so the rows line up over the lead
+    part = data[~((data["channel"] == "lead1_c5-lead1_c6") & (data["condition"] == "probe_2"))]
+    fig = plots.stage2_lead_heatmap(part)
+    panels = {ax.get_title(): ax for ax in fig.axes if ax.get_label() != "<colorbar>"}
+    blank = np.ma.getmaskarray(heat(panels["c5-c6"])[1])
+    assert blank.shape[0] == 3 and blank[1].all() and not blank[0].any() and not blank[2].any()
+    assert not np.ma.getmaskarray(heat(panels["c6-c7"])[1]).any()
+    #conditions of more than one kind are named in full
+    mixed = pd.concat([stage2_wave("c5-c6", "single"), stage2_wave("c5-c6", "probe_2")], ignore_index=True)
+    fig = plots.stage2_lead_heatmap(mixed)
+    assert [label.get_text() for label in fig.axes[0].get_yticklabels()] == ["probe_2", "single"]
+    #19 probes: the rows go by their numbers (2 before 10), and at most 8 are named
+    fig = plots.stage2_lead_heatmap(probes(numbers=range(1, 20)))
+    assert [label.get_text() for label in fig.axes[0].get_yticklabels()] == ["1", "4", "7", "10", "13", "16", "19"]
+    array = heat(fig.axes[0])[1]
+    assert array.shape[0] == 19 and float(np.abs(array[18]).max()) == pytest.approx(150.0) #the artifact, as stored
+
+
+def test_stage2_lead_heatmap_pairs():
+    #not de-artifacted, each row's test pulse is marked on its own row at the gap its name gives, and each waveform
+    #is read around its own pulses for the scale: pair_isi5's response at 12 to 13 ms (0.10 * 2) sets it
+    two = pd.concat([stage2_wave("c5-c6", "pair_isi5", branch="not_deartifacted", second_ms=5.0),
+                     stage2_wave("c5-c6", "pair_isi12", branch="not_deartifacted", second_ms=12.0)])
+    fig = plots.stage2_lead_heatmap(two)
+    ax = fig.axes[0]
+    assert {(m.get_xdata()[0], tuple(m.get_ydata())) for m in marks(ax, "row pulse")} == {(5.0, (-0.5, 0.5)),
+                                                                                         (12.0, (0.5, 1.5))}
+    assert [m.get_xdata()[0] for m in marks(ax, "pulse")] == [0.0]
+    assert heat(ax)[0].get_clim() == pytest.approx((-0.22, 0.22))
+    assert ax.get_xlim() == pytest.approx((-1, 37))
+    assert [label.get_text() for label in ax.get_yticklabels()] == ["5", "12"]
+    assert fig.get_supxlabel() == "time after the conditioning pulse (ms)"
+    assert said(fig) == ("s1 stage 2, dbs1_3: contact 3 of lead 1 stimulates. 2 conditions, pair_isi5 at the bottom "
+                         "to pair_isi12 at the top, not de-artifacted, recorded on lead 1, the lead that stimulates")
+    #de-artifacted, a pair's waveform is its test pulse's: one pulse at time 0 and no mark of a row's own
+    clean = pd.concat([stage2_wave("c5-c6", "pair_isi0dot3"), stage2_wave("c5-c6", "pair_isi5")])
+    fig = plots.stage2_lead_heatmap(clean)
+    assert marks(fig.axes[0], "row pulse") == []
+    assert [label.get_text() for label in fig.axes[0].get_yticklabels()] == ["0.3", "5"]
+    assert fig.get_supxlabel() == "time after the test pulse (ms)"
+
+
+@pytest.mark.parametrize("branch", ["not_deartifacted", "deartifacted"])
+def test_stage2_lead_heatmap_every_cell_is_its_sample(branch):
+    #every pair of the lead, three gaps each, made different per pair and gap: each row of each panel equals its
+    #own waveform sample for sample over the window, and nothing else is in the panel
+    gaps = {"pair_isi0dot3": 0.3, "pair_isi5": 5.0, "pair_isi12": 12.0}
+    raw = branch == "not_deartifacted"
+    data = pd.concat([stage2_wave(pair, name, size=STAGE2_SIZES[pair] * (k + 1), branch=branch,
+                                  second_ms=gap if raw else None)
+                      for pair in STAGE2_PLACES for k, (name, gap) in enumerate(gaps.items())], ignore_index=True)
+    fig = plots.stage2_lead_heatmap(data)
+    low, high = (-1.0, 12.0 + 25.0) if raw else (-1.0, 25.0)
+    drawn = 0
+    for ax in fig.axes:
+        found = [c for c in ax.collections if c.get_gid() == "heat"]
+        if not found:
+            continue #a color bar
+        array = heat(ax)[1]
+        for row, name in enumerate(gaps):
+            mine = data[(data["channel"].map(plots.pair_name) == ax.get_title()) & (data["condition"] == name)
+                        & data["time_ms"].between(low, high)]
+            np.testing.assert_array_equal(array[row].compressed(), mine["value_mV"])
+            drawn += 1
+    assert drawn == len(STAGE2_PLACES) * len(gaps)
+
+
+def test_stage2_lead_heatmap_refuses(monkeypatch):
+    data = probes(tuple(WITHOUT_3))
+    for column, other in (("study_id", "s2"), ("block", "dbs1_4"), ("stim", "stim4"), ("branch", "not_deartifacted")):
+        with pytest.raises(ValueError, match=f"one {column}, and this table holds 2"):
+            plots.stage2_lead_heatmap(pd.concat([data, data.assign(**{column: other})]))
+    with pytest.raises(ValueError, match="channels of 2 leads"):
+        plots.stage2_lead_heatmap(pd.concat([data, probes(lead="lead2")]))
+    with pytest.raises(ValueError, match="rest has no pulse"):
+        plots.stage2_lead_heatmap(stage2_table(WITHOUT_3, ("rest",)))
+    with pytest.raises(ValueError, match="share must be 'all' or 'none'"):
+        plots.stage2_lead_heatmap(data, share="row")
+    with pytest.raises(ValueError, match="no rows for probe_9"):
+        plots.stage2_lead_heatmap(data, ["probe_1", "probe_9"])
+    with pytest.raises(ValueError, match="no 'value_mV' column"):
+        plots.stage2_lead_heatmap(data.drop(columns="value_mV"))
+    moved = data.assign(time_ms=np.where(data["condition"] == "probe_2", data["time_ms"] + 0.3 * 1000 / FS,
+                                         data["time_ms"]))
+    with pytest.raises(ValueError, match="not on the time grid"):
+        plots.stage2_lead_heatmap(moved)
+    assert plt.get_fignums() == [] #none left open by a refusal
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("made up")
+
+    before = dict(matplotlib.rcParams)
+    with monkeypatch.context() as patch:
+        patch.setattr(plots, "draw_heatmap", broken)
+        with pytest.raises(RuntimeError, match="made up"):
+            plots.stage2_lead_heatmap(data)
+    assert plt.get_fignums() == []
+    plots.stage2_lead_heatmap(data)
+    assert dict(matplotlib.rcParams) == before #the caller's settings are as they were
