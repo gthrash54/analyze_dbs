@@ -16,6 +16,16 @@ Figures (2026-12-17):
   A pair's second pulse is marked at its programmed gap and left out of the y limits, from 1 ms before it to 3 ms
   after it, and the time window grows by the gap. A burst column is one pulse, and where the leads take turns its
   title says whose. A name that isn't a crosstalk condition is refused, and a refused figure isn't left open
+- `plots.draw_patient_lines(ax, data, x, y)`: one panel of a measure across patients, each patient's values joined
+  by a line and the mean of the patients on top. A missing value is a gap, the mean is over the patients that have
+  one, and the panel says how many where that isn't everyone. Two rows for one patient at one x are refused
+- `plots.crosstalk_measure_grid(data, value, conditions)`: one crosstalk measure across patients, a row per
+  recording lead and a column per ERNA pair, the conditions along x. A lead's panels share their y axis. Nothing is
+  combined: a pair is a panel, and a patient counts once in a mean. The leads are named by their targets only when
+  every patient's agree
+- A burst's pulse number is checked wherever a figure reads it (`crosstalk_grid` too): every row of a burst needs
+  one, a whole number from 1 to 10 (1 to 20 where the leads take turns). `crosstalk.BURST_PULSES`, as
+  preprocess_dbs has it. `pair_gap_ms` no longer takes pp01 for pp1
 - `crosstalk.PAIR_GAPS_MS` and `crosstalk.pair_gap_ms`: the programmed gap of each ppN, as preprocess_dbs has it
 - The `crosstalk` module docstring said a pair's second pulse falls inside the 3-20 ms window for "every pair but
   pp23". It is the other way round: pp23's gap is 15.38 ms, and the artifact's peak is inside the window from pp16

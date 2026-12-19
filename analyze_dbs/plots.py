@@ -3,14 +3,20 @@ Figures of the ERNA waveforms, drawn with matplotlib. matplotlib comes with the 
 (pip install -e ".[plots]"). Nothing else in the toolbox imports this module, so the cluster jobs run without it.
 
 How the module is laid out:
-- a draw_... function draws one kind of panel on the axes it is given and returns what it drew
-- a figure function (crosstalk_grid) takes a table already cut down to what the figure shows, lays the panels out and
-  returns the Figure. It reads no file and saves none: the caller picks the rows and saves the figure
+- a draw_... function draws one kind of panel on the axes it is given and returns what it drew: draw_waveforms
+  (traces over time), draw_patient_lines (a measure across patients)
+- a figure function (crosstalk_grid, crosstalk_measure_grid) takes a table already cut down to what the figure
+  shows, lays the panels out and returns the Figure. It reads no file and saves none: the caller picks the rows
+  and saves the figure
 - STYLE is the one place the look is set. A figure function draws under it and leaves the caller's settings alone
 
 The data are the waveform tables (crosstalk.crosstalk_waveforms, merge.increment_waveforms,
 stage2.stage2_waveforms): one row per sample, with time_ms, value_mV and the label columns. Pick before plotting:
-everything in the 8 crosstalk blocks is 14 million rows, the three singles of one patient are 29,000.
+everything in the 8 crosstalk blocks is 14 million rows, the three singles of one patient are 29,000. The measure
+figures take the measure tables (crosstalk_erna_mV.csv and the like): one row per waveform.
+
+A measure panel follows one rule: a line is one patient, and nothing is averaged inside a patient. Two rows of one
+patient at one x are refused, a missing value is a gap, and the only mean drawn is over patients, each counted once.
 
 Two rules every waveform panel follows:
 - Its limits are its own. A stimulation waveform keeps its artifact, which is more than a thousand times the response,
@@ -61,6 +67,8 @@ RESPONSE_MS = (3.0, 20.0) #the measure window after a pulse (erna.filtered_erna_
 #artifact leaves the baseline 0.7 to 0.8 ms before its peak (0.5 mV by 0.5 ms before)
 LEAD_IN_MS = 1.0
 PAD = 0.10 #room left over the largest response
+PATIENT_COLOR = "#9a9a9a" #a patient's line where patients aren't told apart by color
+MEAN_COLOR = "#191919" #the mean of the patients: the darkest and widest line, on top
 TARGET_NAMES = {"stn": "STN", "gpi": "GPi", "gpe": "GPe", "vim": "VIM"}
 #her ERNA pairs in her order, as the short names of pair_name: the order of lines and of the legend
 PAIR_ORDER = [f"c{a}-c{b}" for a, b in erna.ERNA_PAIRS]
@@ -231,7 +239,7 @@ def _new_figure(width: float, height: float) -> Figure:
 def _variant(condition: str) -> int:
     #which voices fire, from a crosstalk condition's name: single_1 -> 1, pp17_3 -> 3, bursthf_5 -> 5. The whole name
     #has to be one of the protocol's (a pair's gap too), so a typo never gets a title that reads as a real condition
-    found = re.fullmatch(r"single_([125])|pp\d+_([1-5])|burst(?:hf|lf)_([1-5])", str(condition))
+    found = re.fullmatch(r"single_([125])|pp[1-9]\d*_([1-5])|burst(?:hf|lf)_([1-5])", str(condition))
     if not found:
         raise ValueError(f"{condition!r} isn't a crosstalk condition (single_1, single_2, single_5, ppN_1 to ppN_5, "
                          f"bursthf_1 to bursthf_5, burstlf_1 to burstlf_5)")
@@ -279,13 +287,50 @@ def _who_fires(condition: str, targets: dict, pulse=None) -> str:
 
 
 def _one_pulse(condition: str, rows):
-    #the burst pulse a condition's rows hold: its number, or None when they name none (a single, a pair)
-    #Raises ValueError for more than one: a column of the grid is one waveform per channel
-    pulses = sorted(int(p) for p in pd.unique(rows["pulse"].dropna())) if "pulse" in rows else []
+    """
+    The burst pulse a condition's rows hold: its number. None for a single or a pair, whose pulse column is passed
+    over (they have no pulse number)
+    Raises ValueError for a burst with no pulse column, a row with no pulse, a pulse that isn't a whole number of the
+        burst (1 to 10, or 1 to 20 where the leads take turns: its number says whose pulse it is, so a wrong one
+        would name the wrong lead), or more than one pulse: a column of a figure is one waveform per channel
+    """
+    if not str(condition).startswith("burst"):
+        return None
+    if "pulse" not in rows:
+        raise ValueError(f"{condition} is a burst and the table has no 'pulse' column to say which pulse this is")
+    try:
+        held = pd.to_numeric(rows["pulse"]).astype(float)
+    except (ValueError, TypeError):
+        raise ValueError(f"{condition} has a pulse that isn't a number") from None
+    if held.isna().any():
+        raise ValueError(f"{condition} has {int(held.isna().sum())} rows with no pulse number: every row of a "
+                         f"burst needs one")
+    pulses = sorted(float(p) for p in pd.unique(held))
+    last = crosstalk.BURST_PULSES * (2 if _variant(condition) in (3, 4) else 1)
+    wrong = [f"{p:g}" for p in pulses if p != round(p) or not 1 <= p <= last]
+    if wrong:
+        raise ValueError(f"{condition} has pulse {', '.join(wrong)}: its pulses are 1 to {last}")
     if len(pulses) > 1:
-        raise ValueError(f"{condition} has pulses {', '.join(map(str, pulses))} in the table: pick one pulse of a "
-                         f"burst")
-    return pulses[0] if pulses else None
+        raise ValueError(f"{condition} has pulses {', '.join(f'{p:g}' for p in pulses)} in the table: pick one "
+                         f"pulse of a burst")
+    return int(pulses[0])
+
+
+def _lead_targets(data) -> dict:
+    """
+    {lead: where it sits} from a table's target column, blanks left out. {} when a lead's rows don't agree (two
+    patients with different targets under one lead number): no lead is named then, and all go by their numbers
+    """
+    if "target" not in data:
+        return {}
+    targets = {}
+    for lead, part in data.groupby("lead"):
+        held = {str(target).strip().lower() for target in pd.unique(part["target"].dropna())} - {""}
+        if len(held) > 1:
+            return {}
+        if held:
+            targets[lead] = held.pop()
+    return targets
 
 
 def _column_title(condition: str, rows, targets: dict) -> str:
@@ -358,13 +403,16 @@ def crosstalk_grid(data, conditions=None, *, xlim=None, ylim=None, sharey="row",
     missing = [c for c in conditions if c not in held]
     if missing:
         raise ValueError(f"no rows for {', '.join(missing)} (the table holds: {', '.join(map(str, held))})")
+    twice = sorted({str(c) for c in conditions if conditions.count(c) > 1})
+    if twice:
+        raise ValueError(f"{', '.join(twice)} is asked for twice")
     data = data[data["condition"].isin(conditions)]
     for c in conditions:
         _one_pulse(c, data[data["condition"] == c]) #one pulse of a burst, the same on every lead
     leads = sorted(pd.unique(data["lead"]))
     if isinstance(ylim, dict) and any(lead not in ylim for lead in leads):
         raise ValueError(f"ylim has no limit for {', '.join(lead for lead in leads if lead not in ylim)}")
-    targets = {lead: part["target"].iloc[0] for lead, part in data.groupby("lead")} if "target" in data else {}
+    targets = _lead_targets(data)
     pulses = {c: (0.0,) if crosstalk.pair_gap_ms(c) is None else (0.0, crosstalk.pair_gap_ms(c)) for c in conditions}
     longest = max(p[-1] for p in pulses.values())
     if xlim is None:
@@ -417,5 +465,313 @@ def crosstalk_grid(data, conditions=None, *, xlim=None, ylim=None, sharey="row",
             fig.draw_without_rendering() #lays the figure out and makes its ticks now, while STYLE is in force
     except Exception:
         plt.close(fig) #a figure that was refused part way isn't left open to show up half drawn
+        raise
+    return fig
+
+
+def _kind(value) -> str:
+    #what kind of label a value is: labels of two kinds in one column can't be matched or sorted by one rule
+    if isinstance(value, (bool, np.bool_)):
+        return "true/false"
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return "number"
+    return "text" if isinstance(value, str) else type(value).__name__
+
+
+def _labels(data, column: str) -> list:
+    """
+    A label column's values, one per row, as plain Python values
+    Raises ValueError for a row with none (None, NaN, NA, or text that is empty) or values of more than one kind
+        (numbers with text, true/false with numbers): 1, True and "1" would be matched, sorted and shown by
+        different rules, and one could pass for another
+    """
+    values = data[column].tolist()
+    blank = [v is None or (not isinstance(v, str) and bool(pd.isna(v))) or (isinstance(v, str) and not v.strip())
+             for v in values]
+    if any(blank):
+        raise ValueError(f"{sum(blank)} rows have no {column}: every row needs one")
+    kinds = sorted({_kind(v) for v in values})
+    if len(kinds) > 1:
+        raise ValueError(f"{column!r} holds values of more than one kind ({', '.join(kinds)}): make them one kind")
+    return values
+
+
+def _patient_table(data, x: str, y: str, order: list, patient: str, patients=None) -> pd.DataFrame:
+    """
+    A measure table as patients (rows) by the values of x (columns, as order has them), for one panel
+    Input: data: one row per (patient, value of x); order: the values of x wanted, any of which the table may lack;
+        patients: the rows wanted (default: the patients with a row at one of the values wanted, sorted)
+    Returns: the values of y as floats, NaN where a patient has no row or no value
+    Rows are matched to order and to patients by plain equality, the same rule everywhere. Only the rows at a value
+    of order are read: a row at another x is passed over, whatever it holds
+    Raises ValueError for a column missing, a row with no patient or no x, labels of more than one kind in either,
+        a y that isn't a column of numbers or holds an infinite one, or a patient with two rows at one x (the message
+        names the columns they differ in)
+    """
+    for column in (x, y, patient):
+        if column not in data.columns:
+            raise ValueError(f"the table has no {column!r} column (it has: {', '.join(map(str, data.columns))})")
+    names, xs = _labels(data, patient), _labels(data, x)
+    kinds = pd.api.types
+    if kinds.is_bool_dtype(data[y]) or kinds.is_datetime64_any_dtype(data[y]) or kinds.is_timedelta64_dtype(data[y]):
+        raise ValueError(f"{y!r} isn't a column of numbers (it is {data[y].dtype})")
+    try:
+        values = pd.to_numeric(data[y]).to_numpy(dtype=float, na_value=np.nan)
+    except (ValueError, TypeError) as error:
+        raise ValueError(f"{y!r} holds something that isn't a number ({error})") from None
+    try:
+        position = {name: k for k, name in enumerate(order)}
+    except TypeError:
+        raise ValueError(f"a value of {x} asked for can't be matched to the table (it isn't a plain value)") from None
+    keep = [i for i, value in enumerate(xs) if value in position]
+    if any(np.isinf(values[i]) for i in keep):
+        raise ValueError(f"{y!r} holds an infinite value: it can't be drawn or averaged")
+    if patients is None:
+        patients = sorted({names[i] for i in keep})
+    row = {name: r for r, name in enumerate(patients)}
+    table, seen = np.full((len(patients), len(order)), np.nan), {}
+    for i in keep:
+        key = (row[names[i]], position[xs[i]])
+        if key in seen:
+            same = data.iloc[[j for j in keep if names[j] == names[i] and xs[j] == xs[i]]]
+            differ = [c for c in same.columns if c != y and len(_distinct(same[c])) > 1]
+            labels = [c for c in differ if not pd.api.types.is_float_dtype(same[c])] or differ
+            raise ValueError(f"{names[i]} has {len(same)} rows at {x} {xs[i]!r}"
+                             + (f", which differ in {', '.join(map(repr, labels[:4]))}" if labels else "")
+                             + ": a panel takes one value per patient, so pick one or summarize first")
+        seen[key] = i
+        table[key] = values[i]
+    return pd.DataFrame(table, index=pd.Index(list(patients), dtype=object),
+                        columns=pd.Index(list(order), dtype=object))
+
+
+def _patient_colors(patients: list, colors) -> dict:
+    #the colors given, for the patients drawn. Raises ValueError for one matplotlib doesn't know
+    given = {name: colors[name] for name in patients if name in (colors or {})}
+    wrong = [str(color) for color in given.values() if not is_color_like(color)]
+    if wrong:
+        raise ValueError(f"not a color matplotlib knows: {', '.join(wrong)}")
+    return given
+
+
+def _room_for_counts(axes, tables) -> None:
+    #where a count is written, the panels that share a y axis get a band under their values for it, so a count
+    #never sits on a point: 16% of the values' span below the lowest, 6% above the highest
+    if all(table.notna().all(axis=None) for table in tables):
+        return
+    values = np.concatenate([table.to_numpy(float).ravel() for table in tables])
+    values = values[np.isfinite(values)]
+    if len(values):
+        low, high = float(values.min()), float(values.max())
+        span = (high - low) or abs(high) or 1.0
+        for ax in axes:
+            ax.set_ylim(low - 0.16 * span, high + 0.06 * span)
+
+
+def _draw_patient_table(ax, table, labels: dict, colors: dict, mean: bool) -> dict:
+    #draws a _patient_table: a line per row over the columns at 0, 1, 2 ..., the mean of the rows, and the counts
+    positions = np.arange(table.shape[1])
+    lines = {}
+    for name, values in zip(table.index, table.to_numpy(float)):
+        lines[name], = ax.plot(positions, values, color=colors.get(name, PATIENT_COLOR), linewidth=1.0, marker="o",
+                               markersize=3.5, label=str(name), zorder=2, gid="patient")
+    mean_line = None
+    if mean:
+        mean_line, = ax.plot(positions, table.mean(axis=0).to_numpy(float), color=MEAN_COLOR, linewidth=2.2,
+                             marker="o", markersize=5.5, label="mean", zorder=3, gid="mean")
+    for position, count in zip(positions, table.notna().sum(axis=0)):
+        if count != len(table):
+            ax.annotate(f"n = {count}", (position, 0), xycoords=("data", "axes fraction"), xytext=(0, 2),
+                        textcoords="offset points", ha="center", va="bottom", fontsize=7, color=MARK_COLOR,
+                        gid="count")
+    ax.set_xticks(positions, [str(labels.get(name, name)) for name in table.columns])
+    ax.set_xlim(-0.5, len(positions) - 0.5)
+    return {"patients": lines, "mean": mean_line}
+
+
+def draw_patient_lines(ax, data, x: str, y: str, *, order=None, labels=None, colors=None, mean: bool = True,
+                       ylabel=None, patient: str = "study_id") -> dict:
+    """
+    One panel of a measure across patients: each patient's values joined by a line over the values of x, and the
+    mean of the patients on top
+    Input: ax: the axes to draw on; data: a measure table cut down to one row per (patient, value of x); x: the
+        column along the x axis (a condition, a depth), drawn at 0, 1, 2 ... in order; y: the column of values;
+        order: the values of x to draw, in order (default: all, as they come); labels: {value of x: tick label}
+        (default: the value); colors: {patient: color} (a patient with none given is a quiet gray, so one patient can
+        be picked out); mean: draw the mean of the patients; ylabel: the y label (default: y's name); patient: the
+        column that names the patient
+    Returns: {"patients": {patient: its line}, "mean": the mean's line, or None}, patients in sorted order
+    The patients are the ones with a row at a value of x that is drawn. One with no value at an x (no row there, or
+    NaN) has a gap there, and the mean at that x is over the patients that have one. Where that isn't every patient
+    in the panel, the count is written at the foot of the panel, and the y limits are set to leave a band under the
+    values for it (otherwise they are matplotlib's)
+    The mean's line joins means that can be over different patients. Between two values of x where the count
+    changes, its slope mixes a change in the values with a change in who is counted, and can even point the other
+    way from the patients that have both: read the patients' lines there, not the mean's
+    Nothing is averaged within a patient: two rows of one patient at one x are refused. Which value stands for a
+    patient (one channel, the mean of a lead's channels, the largest) is a choice to make before the call. Every
+    patient counts once in the mean
+    Raises ValueError, before anything is drawn, for no rows, a column missing, a row with no patient or no x,
+        labels of more than one kind in either, a y that isn't a column of numbers or holds an infinite one among the
+        rows drawn, no value of x asked for, one asked for twice or that the table doesn't hold, a color matplotlib
+        doesn't know, or a patient with two rows at one x (the message names the columns they differ in)
+    """
+    for column in (x, y, patient):
+        if column not in data.columns:
+            raise ValueError(f"the table has no {column!r} column (it has: {', '.join(map(str, data.columns))})")
+    if len(data) == 0:
+        raise ValueError("no rows to draw")
+    held = list(dict.fromkeys(_labels(data, x)))
+    order = held if order is None else list(order)
+    if not order:
+        raise ValueError(f"no value of {x} asked for")
+    twice = sorted({str(name) for name in order if order.count(name) > 1})
+    if twice:
+        raise ValueError(f"{x} {', '.join(twice)} is asked for twice")
+    missing = [name for name in order if name not in held]
+    if missing:
+        raise ValueError(f"no rows with {x} {', '.join(map(repr, missing))} (the table holds: "
+                         f"{', '.join(map(repr, held))})")
+    table = _patient_table(data, x, y, order, patient)
+    colors = _patient_colors(list(table.index), colors)
+    drawn = _draw_patient_table(ax, table, labels or {}, colors, mean)
+    _room_for_counts([ax], [table])
+    ax.set_ylabel(y if ylabel is None else ylabel)
+    return drawn
+
+
+def _lead_short(lead: str, targets: dict) -> str:
+    #lead1 -> "STN" when the table says where each lead sits and the two differ, else "lead 1"
+    names = {key: _lead_name(key, targets) for key in ("lead1", "lead2")}
+    short = {key: name[name.index("(") + 1:-1] if "(" in name else "" for key, name in names.items()}
+    if all(short.values()) and short["lead1"] != short["lead2"]:
+        return short[lead]
+    return re.sub(r"^lead(\d+)$", r"lead \1", str(lead))
+
+
+def _who_fires_short(condition: str, targets: dict, pulse=None) -> str:
+    #a crosstalk condition's voices in a few words, for a tick label (_who_fires says it in full)
+    variant = _variant(condition)
+    one, two = _lead_short("lead1", targets), _lead_short("lead2", targets)
+    if str(condition).startswith("burst") and variant in (3, 4):
+        first, other = (one, two) if variant == 3 else (two, one)
+        return f"{first}, {other} in turn" if pulse is None else f"{first if pulse % 2 else other}'s turn"
+    if crosstalk.pair_gap_ms(condition) is not None:
+        return {1: f"{one} twice", 2: f"{two} twice", 3: f"{one}, then {two}", 4: f"{two}, then {one}",
+                5: "both twice"}[variant]
+    return {1: f"{one} fires", 2: f"{two} fires", 5: "both fire"}[variant]
+
+
+def _tick(condition: str, pulse, targets: dict) -> str:
+    #a condition's tick label: its name, a pair's gap, a burst's pulse, and who fires
+    gap = crosstalk.pair_gap_ms(condition)
+    lines = [condition] + ([f"{gap:g} ms"] if gap is not None else []) + ([f"pulse {pulse}"] if pulse else [])
+    return "\n".join(lines + [_who_fires_short(condition, targets, pulse)])
+
+
+def crosstalk_measure_grid(data, value: str = "rms", conditions=None, *, ylabel=None, title=None, colors=None,
+                           sharey: str = "row", panel_size=None) -> Figure:
+    """
+    One crosstalk measure across patients: a row per recording lead, a column per ERNA pair, and in each panel
+    every patient's value joined by a line across the conditions, with the mean of the patients (draw_patient_lines)
+    Input: data: rows of a crosstalk measure table (crosstalk_erna_mV.csv, one of the z tables, or one units of
+        crosstalk_measures), one row per (patient, condition, channel): for a burst, one pulse of it; value: the
+        measure's column (rms, n_peaks, freq, latencies_1, amplitudes_1, coastline ...); conditions: the x axis, in
+        order (default: every condition in the table, in the protocol's order); ylabel: what the value is, with
+        its units (default: the column's name. The table doesn't say whether it is in mV or z); title: the figure's
+        title; colors: {patient: color} (default: with 8 patients or fewer each has a fixed color, in sorted order,
+        and with more they are all one gray. A patient left out of a dict given is gray: {} for all gray, one entry
+        to pick a patient out); sharey: "row" (a lead's panels share their y axis, so the pairs compare along a
+        row: a pair with small values is then drawn small) or "none"; panel_size: (width, height) of one panel in
+        inches (default: 2.2 high, and wide enough for the conditions' tick labels)
+    Returns: the Figure. A tick says the condition, a pair's gap, a burst's pulse and who fires. The leads are named
+        by their targets when every patient's agree, else by number. The legend names the patients that have a
+        color. A panel with no value at all says "no values"
+    The patients are the ones with a row among the conditions drawn, and each panel's counts are out of all of them.
+    No value is combined: each pair is its own panel, so nothing has to stand for a patient's lead, and every
+    patient counts once in a mean. A patient with no value leaves a gap (NaN in the table: not measured, see its
+    reason column, or a measure the waveform doesn't have, such as a frequency with one peak) and the mean is over
+    the others, with the count written where it isn't everyone. Where the count changes from one condition to the
+    next, the mean's slope also carries the change in who is counted (draw_patient_lines). A condition keeps its
+    place on the axis in a panel that has no value for it
+    The measures are the table's: for a pair they are read 3 to 20 ms after the first pulse, where the second
+    pulse's artifact sits for most gaps (crosstalk's module docstring), so a pair's value is not a response size
+    Raises ValueError, with no figure left open, for no rows, a column missing, a row with no patient, condition,
+        channel or lead, a condition asked for twice or that the table doesn't hold, a name that isn't a crosstalk
+        condition, a burst whose rows don't all hold one pulse of it, an unknown sharey, a color matplotlib doesn't
+        know, or two rows for one patient, pair and condition (two tables stacked, two blocks of one patient)
+    """
+    for column in (value, "study_id", "condition", "channel", "lead"):
+        if column not in data.columns:
+            raise ValueError(f"the table has no {column!r} column (it has: {', '.join(map(str, data.columns))})")
+    if len(data) == 0:
+        raise ValueError("no rows to draw")
+    if sharey not in ("row", "none"):
+        raise ValueError(f"sharey must be 'row' or 'none', not {sharey!r}")
+    for column in ("study_id", "condition", "channel", "lead"):
+        _labels(data, column)
+    held = list(pd.unique(data["condition"]))
+    conditions = sorted(held, key=_protocol_order) if conditions is None else list(conditions)
+    for c in conditions:
+        _variant(c)
+    twice = sorted({str(c) for c in conditions if conditions.count(c) > 1})
+    if twice:
+        raise ValueError(f"{', '.join(twice)} is asked for twice")
+    missing = [c for c in conditions if c not in held]
+    if missing:
+        raise ValueError(f"no rows for {', '.join(missing)} (the table holds: {', '.join(map(str, held))})")
+    data = data[data["condition"].isin(conditions)]
+    pulses = {c: _one_pulse(c, data[data["condition"] == c]) for c in conditions}
+    data = data.assign(_pair=data["channel"].map(pair_name))
+    leads = sorted(pd.unique(data["lead"]))
+    pairs = sorted(pd.unique(data["_pair"]), key=_pair_order)
+    patients = sorted(set(_labels(data, "study_id")))
+    if colors is None:
+        colors = dict(zip(patients, CATEGORICAL)) if len(patients) <= len(CATEGORICAL) else {}
+    colors = _patient_colors(patients, colors)
+    targets = _lead_targets(data)
+    ticks = {c: _tick(c, pulses[c], targets) for c in conditions}
+    tables = {(lead, pair): _patient_table(data[(data["lead"] == lead) & (data["_pair"] == pair)]
+                                           .drop(columns="_pair"), "condition", value, conditions, "study_id",
+                                           patients) for lead in leads for pair in pairs}
+    what = value if ylabel is None else ylabel
+    if panel_size is None:
+        panel_size = (max(2.3, 0.85 * len(conditions)), 2.2)
+    fig = _new_figure(panel_size[0] * len(pairs) + 1.9, panel_size[1] * len(leads) + 1.1)
+    try:
+        with matplotlib.rc_context(STYLE):
+            axes = fig.subplots(len(leads), len(pairs), squeeze=False, sharex=True,
+                                sharey="row" if sharey == "row" else False)
+            for r, lead in enumerate(leads):
+                for k, pair in enumerate(pairs):
+                    ax, table = axes[r, k], tables[lead, pair]
+                    if table.notna().any(axis=None):
+                        _draw_patient_table(ax, table, ticks, colors, mean=True)
+                    else:
+                        ax.text(0.5, 0.5, "no values", transform=ax.transAxes, ha="center", va="center",
+                                color=MARK_COLOR)
+                        ax.set_xticks(np.arange(len(conditions)), [ticks[c] for c in conditions])
+                        ax.set_xlim(-0.5, len(conditions) - 0.5)
+                    if r == 0:
+                        ax.set_title(pair)
+                    if k == 0:
+                        ax.set_ylabel(f"recorded on {_lead_name(lead, targets)}\n{what}")
+                    if sharey == "none":
+                        _room_for_counts([ax], [table])
+                if sharey == "row":
+                    _room_for_counts(axes[r], [tables[lead, pair] for pair in pairs])
+            count = f"{len(patients)} patient{'' if len(patients) == 1 else 's'}"
+            fig.suptitle(title if title is not None else f"crosstalk {value}: {count}")
+            handles = [Line2D([], [], color=colors[p], marker="o", markersize=3.5, linewidth=1.0, label=str(p))
+                       for p in patients if p in colors]
+            if len(handles) < len(patients):
+                handles.append(Line2D([], [], color=PATIENT_COLOR, marker="o", markersize=3.5, linewidth=1.0,
+                                      label="another patient" if handles else "a patient"))
+            handles.append(Line2D([], [], color=MEAN_COLOR, marker="o", markersize=5.5, linewidth=2.2,
+                                  label="mean of the patients\nwith a value there"))
+            fig.legend(handles=handles, loc="outside right upper")
+            fig.draw_without_rendering()
+    except Exception:
+        plt.close(fig)
         raise
     return fig
