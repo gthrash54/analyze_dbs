@@ -2179,6 +2179,11 @@ def title_box(fig):
     return next(text for text in fig.texts if text.get_text() == fig.get_suptitle()).get_window_extent()
 
 
+def boxes_overlap(a, b) -> bool:
+    #whether two boxes of a drawn figure share any area
+    return a.x0 < b.x1 and b.x0 < a.x1 and a.y0 < b.y1 and b.y0 < a.y1
+
+
 def test_increment_figures_fit_their_title_on_a_narrow_figure():
     #one column: the title is longer than the figure is wide, so it is broken into lines, every word kept
     data = pd.concat([increment_wave("depth1", stim, (6, 5)) for stim in STIM_SIZES], ignore_index=True)
@@ -2187,6 +2192,8 @@ def test_increment_figures_fit_their_title_on_a_narrow_figure():
         assert "\n" in fig.get_suptitle() and " ".join(fig.get_suptitle().split()) == wide
         box = title_box(fig)
         assert 0 <= box.x0 and box.x1 <= fig.bbox.width
+        #the legend is beside the panels at the top: the title stops before it
+        assert not boxes_overlap(box, fig.legends[0].get_window_extent())
     m = increment_measures()
     m = m[m["channel"] == "lead1_c6-lead1_c5"]
     fig = plots.increment_measure_grid(m, "rms")
@@ -2194,6 +2201,12 @@ def test_increment_figures_fit_their_title_on_a_narrow_figure():
                                                     "that stimulates. 3 patients")
     box = title_box(fig)
     assert "\n" in fig.get_suptitle() and 0 <= box.x0 and box.x1 <= fig.bbox.width
+    #a narrower panel still, where the legend takes much of the figure's width: the title stays left of it
+    for title in (None, "STN DBS, GPi DBS, ERNA RMS in the stimulating lead at all sites"):
+        fig = plots.increment_measure_grid(m, "rms", panel_size=(1.2, 1.5), title=title)
+        box = title_box(fig)
+        assert 0 <= box.x0 and box.x1 <= fig.bbox.width
+        assert not boxes_overlap(box, fig.legends[0].get_window_extent())
     #a title that fits is left on one line
     assert "\n" not in plots.increment_grid(increment_table(depths=("depth1",))).get_suptitle()
     assert "\n" not in plots.increment_measure_grid(increment_measures(), "rms").get_suptitle()
@@ -2399,3 +2412,405 @@ def test_increment_measure_grid_refuses():
         with pytest.raises(ValueError, match=said):
             plots.increment_measure_grid(m, "rms", **wrong)
     assert plt.get_fignums() == [] #none left open by a refusal
+
+
+#the stage 2 figure: one lead's channels laid out as the lead
+
+#her 12 stage 2 pairs and where the figure puts each: (row, column), row 0 at the top of the lead (contact 8)
+STAGE2_PLACES = {"c8-c567": (0, 1),
+                 "c5-c6": (1, 0), "c6-c7": (1, 1), "c7-c5": (1, 2),
+                 "c2-c5": (2, 0), "c3-c6": (2, 1), "c4-c7": (2, 2), "c567-c234": (2, 3),
+                 "c2-c3": (3, 0), "c3-c4": (3, 1), "c4-c2": (3, 2),
+                 "c1-c234": (4, 1)}
+#the 7 pairs left on the lead that stimulates while its contact 3 does: the ones contact 3 is not in
+WITHOUT_3 = ["c8-c567", "c5-c6", "c6-c7", "c7-c5", "c2-c5", "c4-c7", "c4-c2"]
+#the size of each made-up response: 1 for the first pair of STAGE2_PLACES, 2 for the second ... 12 for the last
+STAGE2_SIZES = {pair: float(n) for n, pair in enumerate(STAGE2_PLACES, start=1)}
+ROW_NAMES = ["8 and the dorsal ring", "dorsal ring", "dorsal to ventral", "ventral ring", "1 and the ventral ring"]
+
+
+def stage2_wave(pair="c5-c6", condition="single", lead="lead1", size=None, second_ms=None, **labels):
+    """
+    One made-up stage 2 waveform, as stage2.stage2_waveforms gives it: wave's shape (150 mV within 1 ms of the
+    pulse, then a response whose largest size is 0.10 * size, and 0.5 at 40 ms), with the stage 2 table's labels
+    size: by default the pair's (STAGE2_SIZES); labels: any label column to set another value in
+    """
+    w = wave("single_1", "lead1", (6, 5), STAGE2_SIZES[pair] if size is None else size, second_ms=second_ms)
+    first, second = pair.split("-")
+    table = pd.DataFrame({"study_id": "s1", "block": "dbs1_3", "stim_lead": "lead1", "stim": "stim3",
+                          "output": "dbs_bipolar", "branch": "deartifacted", "condition": condition, "nave": 15,
+                          "channel": f"{lead}_{first}-{lead}_{second}", "time_ms": w["time_ms"].to_numpy(),
+                          "value_mV": w["value_mV"].to_numpy()})
+    return table.assign(**labels)
+
+
+def stage2_table(pairs=tuple(STAGE2_PLACES), conditions=("single",), **kwargs):
+    #one lead's waveforms for one run: every pair asked for, for every condition asked for
+    return pd.concat([stage2_wave(pair, condition, **kwargs) for pair in pairs for condition in conditions],
+                     ignore_index=True)
+
+
+def said(fig):
+    #a figure's title on one line, however it was broken to fit
+    return " ".join(fig.get_suptitle().split())
+
+
+def place(ax):
+    #where a panel sits in its figure's grid: (row, column), and the grid's (rows, columns)
+    spec = ax.get_subplotspec()
+    return (spec.rowspan.start, spec.colspan.start), spec.get_gridspec().get_geometry()
+
+
+def lead_place(pair):
+    #where a pair belongs on the lead, worked out from its contacts and not read off a table. The row is from the
+    #rings its contacts are in: 8 is above the dorsal ring (5, 6, 7), the ventral ring (2, 3, 4) is under it, 1 is
+    #the tip. The column is the first contact's place in its ring. 8 and 1 are single contacts and sit in the
+    #middle, and the pair of the two whole rings has a column of its own
+    first, second = (name[1:] for name in pair.split("-"))
+    dorsal, ventral = "567", "234"
+    if first == "8":
+        return (0, 1)
+    if first == "1":
+        return (4, 1)
+    if (first, second) == (dorsal, ventral):
+        return (2, 3)
+    row = 1 if first in dorsal and second in dorsal else 3 if first in ventral and second in ventral else 2
+    return (row, (dorsal if first in dorsal else ventral).index(first))
+
+
+def test_stage2_lead_grid_lays_the_pairs_out_as_the_lead():
+    assert {pair: lead_place(pair) for pair in STAGE2_PLACES} == STAGE2_PLACES
+    #the lead that does not stimulate records all 12 pairs: every one is at its own place, in a grid of 5 rows
+    #(8 at the top, 1 at the tip) and 4 columns (the fourth holds only the pair of the two whole rings)
+    data = stage2_table(lead="lead2")
+    fig = plots.stage2_lead_grid(data)
+    assert len(fig.axes) == 12
+    by_title = {ax.get_title(): ax for ax in fig.axes}
+    assert sorted(by_title) == sorted(STAGE2_PLACES)
+    for pair, where in STAGE2_PLACES.items():
+        assert place(by_title[pair]) == (where, (5, 4))
+        line, = traces(by_title[pair])
+        mine = data[data["channel"] == f"lead2_{pair.split('-')[0]}-lead2_{pair.split('-')[1]}"]
+        np.testing.assert_array_equal(line.get_ydata(), mine["value_mV"])
+        np.testing.assert_array_equal(line.get_xdata(), mine["time_ms"])
+        assert [m.get_xdata()[0] for m in marks(by_title[pair], "pulse")] == [0.0]
+    #the lead that stimulates has no pair with the stimulating contact in it. The seven left keep their places,
+    #and the grid keeps its five rows, so the same pair is in the same spot whichever contact stimulates. With no
+    #pair of the two whole rings there is no fourth column
+    fig = plots.stage2_lead_grid(stage2_table(WITHOUT_3))
+    by_title = {ax.get_title(): ax for ax in fig.axes}
+    assert sorted(by_title) == sorted(WITHOUT_3)
+    for pair in WITHOUT_3:
+        assert place(by_title[pair]) == (STAGE2_PLACES[pair], (5, 3))
+    #each row is named once, on its first panel from the left
+    assert by_title["c8-c567"].get_ylabel() == "8 and the dorsal ring\nmV"
+    assert by_title["c5-c6"].get_ylabel() == "dorsal ring\nmV" and by_title["c6-c7"].get_ylabel() == ""
+    assert by_title["c2-c5"].get_ylabel() == "dorsal to ventral\nmV" and by_title["c4-c7"].get_ylabel() == ""
+    assert by_title["c4-c2"].get_ylabel() == "ventral ring\nmV" #the only pair of its row that is left
+    assert fig.get_supxlabel() == "time after the pulse (ms)"
+    assert said(fig) == ("s1 stage 2, dbs1_3: contact 3 of lead 1 stimulates. single, recorded on lead 1, the lead "
+                         "that stimulates")
+    assert fig.legends == [] #one condition: the title names it
+    #with places left empty, the ticks are labeled on the lowest panel of each column and the first of each row
+    shown = {pair: (ax.xaxis.get_tick_params()["labelbottom"], ax.yaxis.get_tick_params()["labelleft"])
+             for pair, ax in by_title.items()}
+    assert shown == {"c8-c567": (False, True), "c5-c6": (False, True), "c6-c7": (True, False),
+                     "c7-c5": (False, False), "c2-c5": (True, True), "c4-c7": (False, False),
+                     "c4-c2": (True, True)}
+
+
+def test_stage2_lead_grid_limits():
+    #by default every panel shares one limit, 10% over the largest response of the figure: c1-c234 here, the 12th
+    #pair, 0.10 * 12 = 1.2 mV. The artifact (150 mV) and the bump at 40 ms (0.5 mV) never set it
+    data = stage2_table(lead="lead2")
+    fig = plots.stage2_lead_grid(data)
+    assert all(ax.get_ylim() == pytest.approx((-1.32, 1.32)) for ax in fig.axes)
+    assert all(ax.get_xlim() == pytest.approx((-1, 25)) for ax in fig.axes)
+    first = fig.axes[0]
+    assert all(first.get_shared_y_axes().joined(first, ax) for ax in fig.axes)
+    #sharey="none": every panel its own, 0.11 * its pair's size
+    fig = plots.stage2_lead_grid(data, sharey="none")
+    for ax in fig.axes:
+        assert ax.get_ylim() == pytest.approx((-0.11 * STAGE2_SIZES[ax.get_title()],
+                                               0.11 * STAGE2_SIZES[ax.get_title()]))
+    assert not fig.axes[0].get_shared_y_axes().joined(fig.axes[0], fig.axes[1])
+    #limits given: one size, or (low, high), for every panel. And the time window
+    assert {ax.get_ylim() for ax in plots.stage2_lead_grid(data, ylim=0.5).axes} == {(-0.5, 0.5)}
+    assert {ax.get_ylim() for ax in plots.stage2_lead_grid(data, ylim=(-0.2, 0.4)).axes} == {(-0.2, 0.4)}
+    short = plots.stage2_lead_grid(data, xlim=(-1, 8))
+    assert {ax.get_xlim() for ax in short.axes} == {(-1, 8)}
+    #the limits are read over what is shown: to 8 ms the largest is the 5 to 6 ms response, 0.08 * 12
+    assert all(ax.get_ylim() == pytest.approx((-1.056, 1.056)) for ax in short.axes)
+    with pytest.raises(ValueError, match="sharey"):
+        plots.stage2_lead_grid(data, sharey="row")
+    #a figure with nothing in the response window can't set a limit, and says so
+    flat = data.assign(value_mV=np.where(data["time_ms"] > 2, 0.0, data["value_mV"]))
+    with pytest.raises(ValueError, match="no response"):
+        plots.stage2_lead_grid(flat)
+    assert len(plt.get_fignums()) == 5
+
+
+def test_stage2_lead_grid_limits_of_a_burst_pulse():
+    #a pulse of a burst is cut where the next pulse comes (7.7 ms here), and its last samples already hold the start
+    #of that pulse (50 mV from 6.8 ms on). They never set the limit: the last 1 ms of a waveform that stops inside
+    #the response window is left out. What comes before it counts: 2 mV from 6.2 to 6.6 ms is the largest there
+    data = stage2_table(WITHOUT_3, ("burstNoProbe_3",))
+    data = data[data["time_ms"] <= 7.7].copy()
+    data.loc[data["time_ms"].between(6.2, 6.6), "value_mV"] = 2.0
+    data.loc[data["time_ms"] >= 6.8, "value_mV"] = 50.0
+    fig = plots.stage2_lead_grid(data, xlim=(-1, 7.7))
+    assert all(ax.get_ylim() == pytest.approx((-2.2, 2.2)) for ax in fig.axes)
+    #without the 2 mV the largest left is each pair's own response at 5 to 6 ms, 0.08 * its size: 0.88 for c4-c2
+    data.loc[data["time_ms"].between(6.2, 6.6), "value_mV"] = 0.0
+    assert plots.stage2_lead_grid(data).axes[0].get_ylim() == pytest.approx((-0.968, 0.968))
+    own = plots.stage2_lead_grid(data, sharey="none")
+    assert {ax.get_title(): ax.get_ylim()[1] for ax in own.axes} == pytest.approx(
+        {pair: 0.088 * STAGE2_SIZES[pair] for pair in WITHOUT_3})
+    #next to a waveform that runs on (the last pulse of the burst), each is read by its own length: the long one's
+    #response at 12 to 13 ms counts, 0.10 * 11, and the short one's end still does not
+    long = stage2_table(WITHOUT_3, ("burstNoProbe_10",))
+    both = plots.stage2_lead_grid(pd.concat([data, long], ignore_index=True))
+    assert both.axes[0].get_ylim() == pytest.approx((-1.21, 1.21))
+
+
+def test_stage2_lead_grid_fits_a_long_legend():
+    #68 conditions on one pair: the legend takes as many columns as it needs to stay inside the figure, and the
+    #figure grows wider for the extra columns, so the panels keep their room
+    conditions = [f"probe_{k}" for k in range(1, 69)]
+    data = pd.concat([stage2_wave("c5-c6", condition) for condition in conditions], ignore_index=True)
+    fig = plots.stage2_lead_grid(data)
+    fig.canvas.draw()
+    legend = fig.legends[0]
+    box = legend.get_window_extent()
+    assert 0 <= box.y0 and box.y1 <= fig.bbox.height and box.x1 <= fig.bbox.width
+    assert [entry.get_text() for entry in legend.get_texts()] == conditions
+    assert len({round(entry.get_window_extent().x0) for entry in legend.get_texts()}) > 1 #more than one column
+    assert fig.get_figwidth() > 3 * 2.4 + 1.6
+    #ten conditions fit in one column, and the figure keeps its width
+    ten = plots.stage2_lead_grid(data[data["condition"].isin(conditions[:10])])
+    assert len({round(entry.get_window_extent().x0) for entry in ten.legends[0].get_texts()}) == 1
+    assert ten.get_figwidth() == pytest.approx(3 * 2.4 + 1.6)
+
+
+def test_stage2_lead_grid_a_line_per_condition():
+    #three conditions: a line each in every panel, the same color for a condition everywhere, named in the legend
+    conditions = ("single", "probe_1", "probe_2")
+    data = pd.concat([stage2_wave(pair, condition, size=STAGE2_SIZES[pair] * (k + 1))
+                      for pair in WITHOUT_3 for k, condition in enumerate(conditions)], ignore_index=True)
+    fig = plots.stage2_lead_grid(data)
+    for ax in fig.axes:
+        lines = traces(ax)
+        assert [line.get_label() for line in lines] == ["probe_1", "probe_2", "single"] #sorted: as they are named
+        assert [line.get_color() for line in lines] == list(plots.CATEGORICAL[:3])
+        first, second = ax.get_title().split("-")
+        for line in lines: #each line is its own condition's waveform (the three differ in size)
+            mine = data[(data["channel"] == f"lead1_{first}-lead1_{second}")
+                        & (data["condition"] == line.get_label())]
+            np.testing.assert_array_equal(line.get_ydata(), mine["value_mV"])
+    #c4-c2 is the largest pair left (11), and probe_2 is three times it: 0.10 * 11 * 3 = 3.3, and 10% over
+    assert fig.axes[0].get_ylim() == pytest.approx((-3.63, 3.63))
+    assert [text.get_text() for text in fig.legends[0].get_texts()] == ["probe_1", "probe_2", "single"]
+    assert said(fig) == ("s1 stage 2, dbs1_3: contact 3 of lead 1 stimulates. 3 conditions, recorded on lead 1, "
+                         "the lead that stimulates")
+    #the conditions asked for, in the order asked, with colors and labels given
+    fig = plots.stage2_lead_grid(data, ["single", "probe_2"], colors={"single": "black"},
+                                 labels={"probe_2": "second probe"})
+    assert [line.get_label() for line in traces(fig.axes[0])] == ["single", "second probe"]
+    assert traces(fig.axes[0])[0].get_color() == "black"
+    assert [text.get_text() for text in fig.legends[0].get_texts()] == ["single", "second probe"]
+    #only the single asked for: the limit is the single's, 0.10 * 11 and 10% over
+    fig = plots.stage2_lead_grid(data, ["single"])
+    assert fig.axes[0].get_ylim() == pytest.approx((-1.21, 1.21))
+    with pytest.raises(ValueError, match="no rows for probe_9"):
+        plots.stage2_lead_grid(data, ["single", "probe_9"])
+    #a pair that lacks one of the conditions draws the ones it has
+    part = data[~((data["channel"] == "lead1_c5-lead1_c6") & (data["condition"] == "probe_2"))]
+    fig = plots.stage2_lead_grid(part)
+    assert [line.get_label() for line in traces({ax.get_title(): ax for ax in fig.axes}["c5-c6"])] == ["probe_1",
+                                                                                                      "single"]
+    #the pulses of a burst go by their numbers (2 before 10), and more lines than there are fixed colors are drawn
+    #light to dark in one hue, in that order
+    burst = pd.concat([stage2_wave("c5-c6", f"burstNoProbe_{k}", size=k) for k in range(1, 11)],
+                      ignore_index=True)
+    fig = plots.stage2_lead_grid(burst)
+    lines = traces(fig.axes[0])
+    assert [line.get_label() for line in lines] == [f"burstNoProbe_{k}" for k in range(1, 11)]
+    for k, line in enumerate(lines, start=1): #pulse k is k times the first
+        np.testing.assert_array_equal(line.get_ydata(),
+                                      burst.loc[burst["condition"] == f"burstNoProbe_{k}", "value_mV"])
+    shades = [matplotlib.colors.to_rgb(line.get_color()) for line in lines]
+    light = [0.2126 * r + 0.7152 * g + 0.0722 * b for r, g, b in shades]
+    assert len(set(shades)) == 10 and all(light[k] > light[k + 1] for k in range(9))
+    #rest has no pulse: alone it is drawn with no mark, and with another condition it is refused
+    rest = stage2_table(WITHOUT_3, ("rest",))
+    fig = plots.stage2_lead_grid(rest)
+    assert marks(fig.axes[0], "pulse") == [] and fig.get_supxlabel() == "time (ms)"
+    #the title does not say that a contact stimulates, the whole waveform is shown (-2 to 48 ms made up here), and
+    #with no pulse there is no response window: the limit is 10% over the largest value shown, 150
+    assert said(fig) == ("s1 stage 2, dbs1_3, the run of contact 3 of lead 1: rest, with no stimulation, recorded "
+                         "on lead 1")
+    assert fig.axes[0].get_xlim() == pytest.approx((rest["time_ms"].min(), rest["time_ms"].max()))
+    assert fig.axes[0].get_ylim() == pytest.approx((-165, 165))
+    assert plots.stage2_lead_grid(rest, xlim=(10, 30)).axes[0].get_ylim() == pytest.approx((-0.11 * 11, 0.11 * 11))
+    with pytest.raises(ValueError, match="rest has no pulse"):
+        plots.stage2_lead_grid(pd.concat([rest, stage2_table(WITHOUT_3)]))
+
+
+def test_stage2_lead_grid_a_pair_of_pulses():
+    #not de-artifacted, a pair's waveform starts at its conditioning pulse and holds both: the test pulse is marked
+    #at the gap its name gives, and its artifact (100 mV here) is left out of the limits
+    raw = stage2_table(WITHOUT_3, ("pair_isi5",), branch="not_deartifacted", second_ms=5.0)
+    fig = plots.stage2_lead_grid(raw)
+    ax = fig.axes[0]
+    assert [m.get_xdata()[0] for m in marks(ax, "pulse")] == [0.0, 5.0]
+    #the response window runs from 3 ms after the first pulse to 20 ms after the last, the artifacts left out: the
+    #bump at 12 to 13 ms is the largest there, 0.10 * 11 for c4-c2
+    assert ax.get_ylim() == pytest.approx((-1.21, 1.21))
+    assert fig.get_supxlabel() == "time after the conditioning pulse (ms)"
+    #the window shown runs to 25 ms after the last pulse, and the limits stop 20 ms after it: 5 mV from 26 to 27
+    #ms is on the figure and does not set them
+    assert ax.get_xlim() == pytest.approx((-1, 30))
+    late = raw.copy()
+    late.loc[late["time_ms"].between(26, 27), "value_mV"] = 5.0
+    assert plots.stage2_lead_grid(late).axes[0].get_ylim() == pytest.approx((-1.21, 1.21))
+    short = plots.stage2_lead_grid(stage2_table(WITHOUT_3, ("pair_isi0dot3",), branch="not_deartifacted"))
+    assert [m.get_xdata()[0] for m in marks(short.axes[0], "pulse")] == [0.0, 0.3]
+    #de-artifacted, a pair's waveform is its test pulse's: one pulse, at time 0
+    fig = plots.stage2_lead_grid(stage2_table(WITHOUT_3, ("pair_isi5",)))
+    assert [m.get_xdata()[0] for m in marks(fig.axes[0], "pulse")] == [0.0]
+    assert fig.get_supxlabel() == "time after the test pulse (ms)"
+    #pairs of two gaps in one not de-artifacted figure: both test pulses are marked
+    two = pd.concat([stage2_wave("c5-c6", "pair_isi5", branch="not_deartifacted", second_ms=5.0),
+                     stage2_wave("c5-c6", "pair_isi8", branch="not_deartifacted", second_ms=8.0)])
+    assert [m.get_xdata()[0] for m in marks(plots.stage2_lead_grid(two).axes[0], "pulse")] == [0.0, 5.0, 8.0]
+    #each waveform is read around its own pulses. pair_isi12's test pulse is at 12 ms, where pair_isi5's response
+    #is largest (12 to 13 ms, 0.10 * 2 for c5-c6): that response still sets the limit
+    two = pd.concat([stage2_wave("c5-c6", "pair_isi5", branch="not_deartifacted", second_ms=5.0),
+                     stage2_wave("c5-c6", "pair_isi12", branch="not_deartifacted", second_ms=12.0)])
+    fig = plots.stage2_lead_grid(two)
+    assert fig.axes[0].get_ylim() == pytest.approx((-0.22, 0.22))
+    assert fig.axes[0].get_xlim() == pytest.approx((-1, 37)) #25 ms after the last pulse marked
+    #a panel is marked with the pulses of its own waveforms: a single in one, a pair in the next
+    sparse = pd.concat([stage2_wave("c5-c6", "single", branch="not_deartifacted"),
+                        stage2_wave("c6-c7", "pair_isi5", branch="not_deartifacted", second_ms=5.0)])
+    by_title = {ax.get_title(): ax for ax in plots.stage2_lead_grid(sparse).axes}
+    assert [m.get_xdata()[0] for m in marks(by_title["c5-c6"], "pulse")] == [0.0]
+    assert [m.get_xdata()[0] for m in marks(by_title["c6-c7"], "pulse")] == [0.0, 5.0]
+    #a pair next to a single, de-artifacted: time 0 is each waveform's own pulse
+    mixed = pd.concat([stage2_wave("c5-c6", "pair_isi5"), stage2_wave("c5-c6", "single")])
+    assert plots.stage2_lead_grid(mixed).get_supxlabel() == "time after the pulse (ms)"
+
+
+def test_stage2_lead_grid_says_what_it_shows():
+    #the lead that records while the other stimulates, the other branch, a run with a name of its own
+    other = stage2_table(lead="lead2")
+    assert said(plots.stage2_lead_grid(other)) == (
+        "s1 stage 2, dbs1_3: contact 3 of lead 1 stimulates. single, recorded on lead 2 while lead 1 stimulates")
+    raw = stage2_table(WITHOUT_3, branch="not_deartifacted")
+    assert said(plots.stage2_lead_grid(raw)) == (
+        "s1 stage 2, dbs1_3: contact 3 of lead 1 stimulates. single, not de-artifacted, recorded on lead 1, the "
+        "lead that stimulates")
+    again = stage2_table(WITHOUT_3, stim="stim2_run9")
+    assert said(plots.stage2_lead_grid(again)) == (
+        "s1 stage 2, dbs1_3: contact 2 (run 9) of lead 1 stimulates. single, recorded on lead 1, the lead that "
+        "stimulates")
+    odd = stage2_table(WITHOUT_3, stim="second go") #a run named some other way is said as it is named
+    assert said(plots.stage2_lead_grid(odd)).startswith("s1 stage 2, dbs1_3: second go of lead 1 stimulates.")
+    #a table that doesn't say which lead stimulates
+    bare = stage2_table(WITHOUT_3).drop(columns="stim_lead")
+    assert said(plots.stage2_lead_grid(bare)) == "s1 stage 2, dbs1_3: contact 3 stimulates. single, recorded on lead 1"
+    assert plots.stage2_lead_grid(bare, title="mine").get_suptitle() == "mine"
+    blank = stage2_table(WITHOUT_3, stim_lead="")
+    assert said(plots.stage2_lead_grid(blank)) == "s1 stage 2, dbs1_3: contact 3 stimulates. single, recorded on lead 1"
+    padded = stage2_table(WITHOUT_3, stim_lead="lead1 ")
+    assert said(plots.stage2_lead_grid(padded)) == (
+        "s1 stage 2, dbs1_3: contact 3 of lead 1 stimulates. single, recorded on lead 1, the lead that stimulates")
+    #a narrow figure's title is broken into lines that fit
+    fig = plots.stage2_lead_grid(stage2_table(["c8-c567"]), panel_size=(1.6, 1.4))
+    fig.canvas.draw()
+    box = next(text for text in fig.texts if text.get_text() == fig.get_suptitle()).get_window_extent()
+    assert "\n" in fig.get_suptitle() and 0 <= box.x0 and box.x1 <= fig.bbox.width
+    fig = plots.stage2_lead_grid(stage2_table(WITHOUT_3), panel_size=(2.0, 1.0))
+    assert fig.get_figheight() == pytest.approx(5 * 1.0 + 1.1)
+    #a title is broken between words only, at any width: never inside "de-artifacted"
+    for width in (1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2, 2.4):
+        fig = plots.stage2_lead_grid(raw, panel_size=(width, 1.2))
+        assert said(fig) == ("s1 stage 2, dbs1_3: contact 3 of lead 1 stimulates. single, not de-artifacted, "
+                             "recorded on lead 1, the lead that stimulates"), width
+
+
+def test_stage2_lead_grid_keeps_its_title_clear_of_the_legend():
+    #ten conditions on the lead that doesn't stimulate: the legend is beside the panels at the top, and the title,
+    #centered on the figure, would run into it. It is centered on the panels, left of the legend
+    conditions = [f"burstNoProbe_{k}" for k in range(1, 11)]
+    data = stage2_table(conditions=conditions, lead="lead2", study_id="study0001")
+    fig = plots.stage2_lead_grid(data)
+    title, legend = title_box(fig), fig.legends[0].get_window_extent()
+    assert said(fig) == ("study0001 stage 2, dbs1_3: contact 3 of lead 1 stimulates. 10 conditions, recorded on "
+                         "lead 2 while lead 1 stimulates")
+    assert not boxes_overlap(title, legend)
+    assert 0 <= title.x0 and title.x1 <= legend.x0
+    assert (title.x0 + title.x1) / 2 == pytest.approx(legend.x0 / 2, abs=1) #in the middle of the room left of it
+    #a title too wide for that room is broken into lines that fit it
+    fig = plots.stage2_lead_grid(data, title="a long title " * 12)
+    title, legend = title_box(fig), fig.legends[0].get_window_extent()
+    assert "\n" in fig.get_suptitle() and said(fig) == ("a long title " * 12).strip()
+    assert 0 <= title.x0 and title.x1 <= legend.x0
+    #wide letters after narrow ones: the lines are shortened until the widest fits
+    fig = plots.stage2_lead_grid(data, title=("iiii " * 40 + "WWWW " * 40).strip())
+    title, legend = title_box(fig), fig.legends[0].get_window_extent()
+    assert said(fig) == ("iiii " * 40 + "WWWW " * 40).strip()
+    assert 0 <= title.x0 and title.x1 <= legend.x0
+    #a short title is clear of the legend where it is, and stays in the middle of the figure
+    fig = plots.stage2_lead_grid(data, title="s1")
+    box = title_box(fig)
+    assert (box.x0 + box.x1) / 2 == pytest.approx(fig.bbox.width / 2, abs=1)
+    #no legend (one condition): a title wider than the figure is still broken to fit the figure
+    fig = plots.stage2_lead_grid(stage2_table(), title="a long title " * 25)
+    box = title_box(fig)
+    assert "\n" in fig.get_suptitle() and 0 <= box.x0 and box.x1 <= fig.bbox.width
+
+
+def test_stage2_lead_grid_refuses(monkeypatch):
+    data = stage2_table(WITHOUT_3)
+    for column, other in (("study_id", "s2"), ("block", "dbs1_4"), ("stim", "stim4"), ("stim_lead", "lead2"),
+                          ("output", "dbs_commonavg"), ("branch", "not_deartifacted")):
+        with pytest.raises(ValueError, match=f"one {column}, and this table holds 2"):
+            plots.stage2_lead_grid(pd.concat([data, data.assign(**{column: other})]))
+    #both leads' channels: a figure is one lead
+    with pytest.raises(ValueError, match="channels of 2 leads .lead1, lead2.: pick one"):
+        plots.stage2_lead_grid(pd.concat([data, stage2_table(lead="lead2")]))
+    #a channel that is not one of her 12 pairs has no place on the lead
+    with pytest.raises(ValueError, match="lead1_c1 has no place"):
+        plots.stage2_lead_grid(pd.concat([data, stage2_wave().assign(channel="lead1_c1")]))
+    for column in ("study_id", "block", "stim", "output", "branch", "condition", "channel", "time_ms", "value_mV"):
+        with pytest.raises(ValueError, match=f"no '{column}' column"):
+            plots.stage2_lead_grid(data.drop(columns=column))
+    with pytest.raises(ValueError, match="no rows"):
+        plots.stage2_lead_grid(data.iloc[:0])
+    with pytest.raises(ValueError, match="the rows have no study_id"):
+        plots.stage2_lead_grid(data.assign(study_id=None))
+    for column in ("study_id", "block", "stim", "output", "branch"): #blank, as a block file with no label gives
+        for nothing in ("", "  "):
+            with pytest.raises(ValueError, match=f"the rows have no {column}"):
+                plots.stage2_lead_grid(data.assign(**{column: nothing}))
+    #common-average rows, even under channel names that look bipolar
+    with pytest.raises(ValueError, match="output dbs_bipolar.*dbs_commonavg"):
+        plots.stage2_lead_grid(data.assign(output="dbs_commonavg"))
+    with pytest.raises(ValueError, match="same time_ms more than once"): #the same rows twice
+        plots.stage2_lead_grid(pd.concat([data, data]))
+    with pytest.raises(ValueError, match="pair_isiX"): #a pair whose gap can't be read off its name
+        plots.stage2_lead_grid(stage2_table(WITHOUT_3, ("pair_isiX",), branch="not_deartifacted"))
+    assert plt.get_fignums() == [] #none left open by a refusal
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("made up")
+
+    before = dict(matplotlib.rcParams)
+    with monkeypatch.context() as patch:
+        patch.setattr(plots, "draw_waveforms", broken)
+        with pytest.raises(RuntimeError, match="made up"):
+            plots.stage2_lead_grid(data)
+    assert plt.get_fignums() == []
+    plots.stage2_lead_grid(data)
+    assert dict(matplotlib.rcParams) == before #the caller's settings are as they were

@@ -1724,13 +1724,30 @@ def _take_name(block, increment, depth, retake=None) -> str:
 
 
 def _fit_title(fig, title) -> None:
-    #breaks a title that is wider than its figure into lines that fit, so a figure of one or two columns still says
-    #what it shows. The figure has to be laid out already, and is laid out again when the title changes
-    width, room = title.get_window_extent().width, 0.94 * fig.bbox.width
-    if width > room:
-        lines = title.get_text().split("\n")
-        chars = max(20, int(max(len(line) for line in lines) * room / width))
-        title.set_text("\n".join(piece for line in lines for piece in textwrap.wrap(line, chars) or [""]))
+    #keeps a title inside its figure and clear of a legend beside the panels, so a figure of one or two columns
+    #still says what it shows. A title that runs into a legend on its right is centered on the room left of that
+    #legend. A title wider than its room is broken into lines between words, and the lines are shortened until the
+    #widest fits or a line is down to its longest word. The figure has to be laid out already, and is laid out
+    #again when the title changes
+    box, room = title.get_window_extent(), fig.bbox.width
+    beside = [legend.get_window_extent() for legend in fig.legends]
+    edges = [held.x0 for held in beside
+             if (held.x0 + held.x1) / 2 > room / 2 and held.y1 > box.y0 and box.x1 > held.x0]
+    moved = bool(edges)
+    if moved:
+        room = min(edges)
+        title.set_x(room / 2 / fig.bbox.width)
+    lines = title.get_text().split("\n")
+    chars = max(len(line) for line in lines)
+    word = max((len(word) for line in lines for word in line.split()), default=1)
+    while box.width > 0.94 * room and chars > word:
+        chars = max(word, min(chars - 1, int(chars * 0.94 * room / box.width)))
+        title.set_text("\n".join(piece for line in lines
+                                 for piece in textwrap.wrap(line, chars, break_long_words=False,
+                                                            break_on_hyphens=False) or [""]))
+        fig.draw_without_rendering()
+        box, moved = title.get_window_extent(), False
+    if moved:
         fig.draw_without_rendering()
 
 
@@ -2004,5 +2021,276 @@ def increment_measure_grid(data, value: str = "rms", depths=None, *, ylabel=None
             _fit_title(fig, said)
     except Exception:
         plt.close(fig)
+        raise
+    return fig
+
+
+#the stage 2 figure: one lead's channels laid out as the lead
+
+#where each of her 12 stage 2 pairs sits: (row, column), row 0 at the top of the lead (contact 8) and row 4 at its
+#tip (contact 1). The rows are the groups her stage 2 figures are built from (dbsrow in
+#uh3_stage2_erp_plot_dashboard.R): 8 and the dorsal ring, the dorsal ring's pairs, the pairs from one ring to the
+#other, the ventral ring's pairs, 1 and the ventral ring. Within a row the pairs are in her order. The pair of the
+#two whole rings is in her dorsal-ventral group, so it sits at the end of that row, in a column of its own
+LEAD_PLACES = {"c8-c567": (0, 1),
+               "c5-c6": (1, 0), "c6-c7": (1, 1), "c7-c5": (1, 2),
+               "c2-c5": (2, 0), "c3-c6": (2, 1), "c4-c7": (2, 2), "c567-c234": (2, 3),
+               "c2-c3": (3, 0), "c3-c4": (3, 1), "c4-c2": (3, 2),
+               "c1-c234": (4, 1)}
+LEAD_ROWS = ("8 and the dorsal ring", "dorsal ring", "dorsal to ventral", "ventral ring", "1 and the ventral ring")
+STAGE2_XLIM_MS = (-1.0, 25.0) #a stage 2 waveform starts 1 ms before its pulse. Shown to this long after the last
+SHADES = ("Blues", 0.35, 1.0) #more lines than fixed colors: one hue, light to dark, from this part of the colormap
+
+
+def _stage2_gap_ms(condition):
+    #a stage 2 pair's gap in ms from its name (pair_isi5 -> 5.0, pair_isi0dot3 -> 0.3). None for any other condition
+    condition = str(condition)
+    if not condition.startswith("pair_isi"):
+        return None
+    found = re.fullmatch(r"pair_isi(\d+)(?:dot(\d+))?", condition)
+    if not found:
+        raise ValueError(f"{condition} is named as a pair, and its gap can't be read off the name")
+    return float(f"{found[1]}.{found[2] or 0}")
+
+
+def _numbered_order(name) -> tuple:
+    #conditions in the order they are named and numbered: probe_2 before probe_10, pair_isi0dot8 before pair_isi5
+    name = str(name)
+    found = re.fullmatch(r"(.*?)(\d+)(?:dot(\d+))?", name)
+    return (found[1], float(f"{found[2]}.{found[3] or 0}"), name) if found else (name, -1.0, name)
+
+
+def _run_name(stim) -> str:
+    #a stage 2 run in words: stim3 -> contact 3, and stim2_run9 (a contact that was run again) -> contact 2 (run 9).
+    #A run named any other way is said as it is named
+    found = re.fullmatch(r"stim(\d+)(?:_run(\d+))?", str(stim))
+    if not found:
+        return str(stim)
+    return f"contact {found[1]}" + (f" (run {found[2]})" if found[2] else "")
+
+
+def _stage2_size(wave, gap, shown, pulsed: bool = True) -> float:
+    """
+    The size of one stage 2 waveform for the y limits: response_limit over the part of it that is shown, its own
+    pulses left out
+    Input: wave: the rows of one waveform; gap: the time of its second pulse (a pair that still holds both), or
+        None; shown: (first, last) time drawn, in ms; pulsed: False for rest, which has no pulse and so no response
+        window (its size is the largest |value| shown)
+    Returns: the largest |value| from 3 ms after the waveform's first pulse to 20 ms after its last, between the
+        times shown, with the samples next to a pulse left out. NaN when nothing is left
+    A waveform that stops inside that window was cut where a next pulse comes (a pulse of a burst: the next pulse of
+    the burst), and its last samples already hold the start of that pulse. Its end counts as a pulse: the last
+    LEAD_IN_MS of it is left out
+    """
+    seen = wave[wave["time_ms"].between(shown[0], shown[1])]
+    if not pulsed:
+        values = np.abs(seen["value_mV"].to_numpy(float))
+        return float(np.nanmax(values)) if np.isfinite(values).any() else float("nan")
+    pulses = [0.0] if gap is None else [0.0, float(gap)]
+    end = float(wave["time_ms"].max())
+    if end < pulses[-1] + RESPONSE_MS[1]:
+        pulses.append(end)
+    return response_limit(seen, pulses)
+
+
+def _legend_beside(fig, handles: list) -> None:
+    #the legend beside the panels, at the top right, in as many columns as it takes to fit the figure's height.
+    #Columns past the first widen the figure by their width, so the panels keep their room. Lays the figure out
+    columns = 1
+    while True:
+        legend = fig.legend(handles=handles, loc="outside right upper", ncols=columns)
+        fig.draw_without_rendering()
+        box = legend.get_window_extent()
+        if box.height <= fig.bbox.height or columns >= len(handles):
+            break
+        legend.remove()
+        columns += 1
+    if columns > 1:
+        fig.set_size_inches(fig.get_figwidth() + box.width / fig.dpi * (columns - 1) / columns, fig.get_figheight())
+        fig.draw_without_rendering()
+
+
+def stage2_lead_grid(data, conditions=None, *, colors=None, labels=None, xlim=None, ylim=None,
+                     sharey: str = "all", title=None, panel_size=(2.4, 1.5)) -> Figure:
+    """
+    One lead's stage 2 waveforms for one run, laid out as the lead: a panel per bipolar pair at the pair's place on
+    the lead, contact 8 at the top and contact 1 at the bottom, and in each panel a line per condition
+    (draw_waveforms)
+    Input: data: rows of stage2.stage2_waveforms (output "dbs_bipolar") for one patient, one block, one run
+        (stim), one branch and the channels of one lead; conditions: the lines, in order (default: every
+        condition in the table, as they are named and numbered: probe_2 before probe_10); colors, labels:
+        {condition: color} and {condition: legend text} (default: the fixed colors in the order drawn, or with more
+        than 8 lines one hue from light to dark in that order, and the condition's name); xlim: the time window in
+        ms (default: STAGE2_XLIM_MS, from 1 ms before the pulse to 25 ms after the last pulse marked, and for rest
+        the whole waveform); ylim: None (from sharey), a number or (low, high) for every panel; sharey, used when
+        ylim is None: "all" (one limit for the figure, PAD over the largest size of its panels, so sizes compare
+        over the lead) or "none" (each panel its own, so every shape shows and sizes don't compare); title: the
+        figure's title; panel_size: (width, height) of one panel in inches
+    Returns: the Figure. The grid has five rows whichever pairs the table holds (LEAD_ROWS, from the top of the
+        lead: 8 and the dorsal ring, the dorsal ring's pairs, the pairs from one ring to the other, the ventral
+        ring's pairs, 1 and the ventral ring) and each pair has its own place in it (LEAD_PLACES). A pair the
+        table doesn't hold leaves its place empty: on the lead that stimulates, every pair with the stimulating
+        contact in it. The pair of the two whole rings (c567-c234) is in a fourth column, which is there only when
+        the table holds that pair. The title says the patient, the block, the stimulating contact and its lead,
+        the condition (or how many), the branch when it isn't the de-artifacted one, the lead that recorded and
+        whether that lead is the one stimulating. With more than one condition a legend names the lines, in as
+        many columns as it takes to fit the figure's height
+    The layout is her stage 2 patchwork design, with two differences. Hers drops the row that is empty for the
+    stimulating contact, so a pair moves up or down from one contact's figure to the next. Here the five rows stay,
+    and a pair is in the same spot in every figure. And hers has no place for c567-c234, which the lead that
+    doesn't stimulate records
+    Time 0 is where preprocess_dbs has the waveform's own pulse (her TTL, 1 ms after the waveform's start). Not
+    de-artifacted, a pair ("pair_isi<gap>") starts at its conditioning pulse and holds both pulses: the test pulse
+    is marked at the gap its name gives, in the panels that hold that pair. De-artifacted, a pair's waveform is its
+    test pulse's, with one pulse at time 0, and lining a waveform up with the artifact's template can have moved it
+    by a sample or two (0.02 to 0.04 ms at 50 kHz): time 0 is then the nominal pulse. Rest has no pulse: it is drawn
+    with no mark, over its whole length, and only in a figure of its own. A sham pulse (single_zero, 0 uA) is drawn
+    as any pulse, marked where the pulse would be, and only its name says that nothing was delivered
+    The limits come from each waveform's own size (PAD over the largest): the largest |value| from 3 ms after its
+    first pulse to 20 ms after its last (response_limit), over the part that xlim shows, its own pulses left out.
+    A pulse of a burst is cut where the next pulse comes, and its last samples already hold the start of that
+    pulse: a waveform that stops inside the window has its last LEAD_IN_MS left out. Rest has no window: its size
+    is the largest |value| shown
+    Nothing is averaged or combined: every line is one waveform of the table
+    Raises ValueError, with no figure left open, for no rows, a column missing, more than one patient, block, run,
+        output, branch or stimulating lead, a blank patient, block, run, output or branch, an output that isn't
+        dbs_bipolar, the channels of more than one lead, a channel that isn't one of her 12 pairs, a pair whose gap
+        can't be read off its name, rest together with another condition, an unknown sharey, a figure or panel with
+        nothing to set its limits from, or anything draw_waveforms refuses (a condition asked for twice or that the
+        table doesn't hold, a line that would be two waveforms). A blank stimulating lead is drawn, and the title
+        then leaves out which lead stimulates
+    """
+    for column in ("study_id", "block", "stim", "output", "branch", "condition", "channel", "time_ms", "value_mV"):
+        if column not in data.columns:
+            raise ValueError(f"the table has no {column!r} column (it has: {', '.join(map(str, data.columns))})")
+    if len(data) == 0:
+        raise ValueError("no rows to draw")
+    if sharey not in ("all", "none"):
+        raise ValueError(f"sharey must be 'all' or 'none', not {sharey!r}")
+    one = {}
+    for column in ("study_id", "block", "stim", "output", "branch", *(c for c in ("stim_lead",) if c in data)):
+        held = _distinct(data[column])
+        if len(held) != 1:
+            raise ValueError(f"stage2_lead_grid draws one {column}, and this table holds {len(held)} "
+                             f"({', '.join(map(str, held[:4]))}): pick one")
+        blank = held[0] is None or str(held[0]).strip() == ""
+        if blank and column != "stim_lead":
+            raise ValueError(f"the rows have no {column}: every row needs one")
+        one[column] = None if blank else held[0]
+    if one["output"] != "dbs_bipolar":
+        raise ValueError(f"this figure draws her 12 bipolar pairs (output dbs_bipolar), and these rows are "
+                         f"{one['output']}")
+    #the channels: her pairs, on one lead
+    channels = list(dict.fromkeys(_labels(data, "channel")))
+    leads = {}
+    for channel in channels:
+        found = re.fullmatch(r"(lead\d+)_c\d+-(lead\d+)_c\d+", str(channel))
+        if not found or found[1] != found[2] or pair_name(channel) not in LEAD_PLACES:
+            raise ValueError(f"{channel} has no place on the lead: this figure draws her 12 stage 2 pairs (output "
+                             f"dbs_bipolar: {', '.join(LEAD_PLACES)}), and it is not one of them")
+        leads[channel] = found[1]
+    if len(set(leads.values())) != 1:
+        raise ValueError(f"the table holds channels of {len(set(leads.values()))} leads "
+                         f"({', '.join(sorted(set(leads.values())))}): pick one")
+    lead = leads[channels[0]]
+    held = sorted(dict.fromkeys(_labels(data, "condition")), key=_numbered_order)
+    conditions = held if conditions is None else list(conditions)
+    rest = conditions == ["rest"]
+    if "rest" in conditions and not rest:
+        raise ValueError("rest has no pulse, and the other conditions' is marked at time 0: draw rest in a figure "
+                         "of its own")
+    #each waveform's second pulse: not de-artifacted, a pair's test pulse at the gap its name gives
+    raw = one["branch"] != "deartifacted"
+    gaps = [_stage2_gap_ms(condition) for condition in conditions]
+    paired = [gap is not None for gap in gaps]
+    second = {condition: gap if raw else None for condition, gap in zip(conditions, gaps)}
+    if colors is None and len(conditions) > len(CATEGORICAL): #an ordered run of lines: one hue, light to dark
+        name, light, dark = SHADES
+        shades = matplotlib.colormaps[name](np.linspace(light, dark, len(conditions)))
+        colors = {condition: to_hex(shade) for condition, shade in zip(conditions, shades)}
+    colors = _line_colors(conditions, colors)
+    data = data.assign(_pair=data["channel"].map(pair_name))
+    cells = {pair: part.drop(columns="_pair") for pair, part in data[data["condition"].isin(conditions)]
+             .groupby("_pair", sort=False)}
+    missing = [str(c) for c in conditions if c not in held]
+    if missing or not cells:
+        raise ValueError(f"no rows for {', '.join(missing)} (the table holds: {', '.join(map(str, held))})")
+    if xlim is None:
+        if rest:
+            times = pd.concat([cell["time_ms"] for cell in cells.values()])
+            xlim = (float(times.min()), float(times.max()))
+        else:
+            last = max((gap for gap in second.values() if gap is not None), default=0.0)
+            xlim = (STAGE2_XLIM_MS[0], last + STAGE2_XLIM_MS[1])
+    #each panel's limits: given, its own, or from the largest of the figure. A panel's size is the largest of its
+    #waveforms', each read around its own pulses
+    sizes = {}
+    for pair, cell in cells.items():
+        own = [_stage2_size(wave, second[condition], xlim, pulsed=not rest)
+               for condition, wave in cell.groupby("condition", sort=False)]
+        sizes[pair] = max((size for size in own if np.isfinite(size)), default=np.nan)
+    if ylim is not None:
+        limits = dict.fromkeys(cells, _limits(ylim, np.nan, ""))
+    elif sharey == "none":
+        limits = {pair: _limits(None, size, pair) for pair, size in sizes.items()}
+    else:
+        largest = max((size for size in sizes.values() if np.isfinite(size)), default=np.nan)
+        limits = dict.fromkeys(cells, _limits(None, largest, "the figure"))
+    columns = 1 + max(LEAD_PLACES[pair][1] for pair in cells) if "c567-c234" in cells else 3
+    mosaic = [["."] * columns for _ in LEAD_ROWS]
+    for pair in cells:
+        mosaic[LEAD_PLACES[pair][0]][LEAD_PLACES[pair][1]] = pair
+    #what the title says
+    stim_lead = None if one.get("stim_lead") is None else str(one["stim_lead"]).strip()
+    contact = f"{_run_name(one['stim'])}{' of ' + _lead_name(stim_lead, {}) if stim_lead else ''}"
+    branch = {"deartifacted": "", "not_deartifacted": ", not de-artifacted"}.get(one["branch"], f", {one['branch']}")
+    if rest:
+        words = (f"{one['study_id']} stage 2, {one['block']}, the run of {contact}: rest, with no stimulation"
+                 f"{branch}, recorded on {_lead_name(lead, {})}")
+    else:
+        what = str(conditions[0]) if len(conditions) == 1 else f"{len(conditions)} conditions"
+        role = ""
+        if stim_lead:
+            role = ", the lead that stimulates" if lead == stim_lead else \
+                f" while {_lead_name(stim_lead, {})} stimulates"
+        words = (f"{one['study_id']} stage 2, {one['block']}: {contact} stimulates. {what}{branch}, recorded on "
+                 f"{_lead_name(lead, {})}{role}")
+    pulse = "pulse"
+    if all(paired):
+        pulse = "conditioning pulse" if raw else "test pulse"
+    fig = _new_figure(panel_size[0] * columns + 1.6, panel_size[1] * len(LEAD_ROWS) + 1.1)
+    try:
+        with matplotlib.rc_context(STYLE):
+            axes = fig.subplot_mosaic(mosaic, sharex=True, sharey=ylim is not None or sharey == "all",
+                                      empty_sentinel=".")
+            for pair, ax in axes.items():
+                cell = cells[pair]
+                here = set(cell["condition"])
+                order = [condition for condition in conditions if condition in here]
+                #the pulses of the waveforms in this panel: each one's own at time 0, and a pair's test pulse
+                marks = () if rest else tuple(sorted({0.0, *(second[c] for c in order if second[c] is not None)}))
+                draw_waveforms(ax, cell, "condition", order=order, colors={c: colors[c] for c in order},
+                               labels=labels, xlim=xlim, ylim=limits[pair], pulses_ms=marks, xlabel=None,
+                               ylabel=None)
+                ax.set_title(pair)
+                row, column = LEAD_PLACES[pair]
+                #a row's label and y ticks go on its first panel from the left, a column's x ticks on its lowest
+                #panel: with places left empty, that isn't always the grid's first column or last row
+                first = min(LEAD_PLACES[other][1] for other in cells if LEAD_PLACES[other][0] == row) == column
+                lowest = max(LEAD_PLACES[other][0] for other in cells if LEAD_PLACES[other][1] == column) == row
+                if first:
+                    ax.set_ylabel(f"{LEAD_ROWS[row]}\nmV")
+                ax.tick_params(labelleft=first or (ylim is None and sharey == "none"), labelbottom=lowest)
+            fig.supxlabel("time (ms)" if rest else f"time after the {pulse} (ms)")
+            said = fig.suptitle(title if title is not None else words)
+            #the figure is laid out and its ticks made now, while STYLE is in force
+            if len(conditions) > 1:
+                _legend_beside(fig, [Line2D([], [], color=colors[c], label=str((labels or {}).get(c, c)))
+                                     for c in conditions])
+            else:
+                fig.draw_without_rendering()
+            _fit_title(fig, said)
+    except Exception:
+        plt.close(fig) #a figure that was refused part way isn't left open to show up half drawn
         raise
     return fig
