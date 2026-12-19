@@ -75,6 +75,10 @@ PAIR_GAPS_MS = {1: 0.25, 5: 0.96, 10: 1.92, 14: 2.88, 16: 3.85, 17: 4.81, 18: 5.
 #pulses per voice in a burst (preprocess_dbs.crosstalk.BURST_PULSES): a burst's pulses are numbered 1 to 10, or 1 to
 #20 where the leads take turns (_3, _4)
 BURST_PULSES = 10
+#the programmed time between one voice's pulses in a burst, in ms (130 Hz and 43 Hz), and in a burst that takes turns
+#(_3, _4) how long after a pulse the other voice fires (preprocess_dbs.crosstalk.BURST_PERIODS_MS, BURST_DELAYS_MS)
+BURST_PERIODS_MS = {"hf": 7.69, "lf": 23.07}
+BURST_DELAYS_MS = {"hf": 3.85, "lf": 11.54}
 
 
 def split_condition(name: str) -> tuple:

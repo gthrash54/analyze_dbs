@@ -1207,6 +1207,8 @@ def test_crosstalk_singles_page_row_with_no_response_still_shares_its_limits():
 def test_crosstalk_singles_page_refuses():
     table = singles_table()
     for wrong, said in [(pd.concat([table, singles_table("s2")]), "one block"), (table.iloc[:0], "no rows"),
+                        #another patient's rows are refused whatever they hold: here a pair, which the page passes over
+                        (pd.concat([table, wave("pp17_3", second_ms=4.81, study="s2")]), "one block"),
                         (table.drop(columns="lead"), "lead"), (pd.concat([table, table]), "more than once"),
                         (table[table["condition"] == "nothing"], "no rows"),
                         (wave("pp17_3", second_ms=4.81), "single_1")]:
@@ -1432,7 +1434,10 @@ def test_crosstalk_pairs_page_what_is_missing_and_what_is_refused():
                         ((table[table["condition"].str.startswith("burst")], "c6-c5", clocks), "no rows"),
                         ((pd.concat([table, table]), "c6-c5", clocks), "more than once"),
                         ((pd.concat([table, twin]), "c6-c5", clocks), "more than one channel named c6-c5"),
-                        ((pd.concat([table, table.assign(study_id="s2")]), "c6-c5", clocks), "one block")]:
+                        ((pd.concat([table, table.assign(study_id="s2")]), "c6-c5", clocks), "one block"),
+                        #another patient's rows are refused whatever they hold: here a channel the page passes over
+                        ((pd.concat([table, wave("single_1", "lead1", (7, 6), study="s2")]), "c6-c5", clocks),
+                         "one block")]:
         with pytest.raises(ValueError, match=said):
             plots.crosstalk_pairs_page(*wrong)
     assert plt.get_fignums() == made #none left open by a refusal
@@ -1463,3 +1468,460 @@ def test_crosstalk_pages_keep_their_own_look_under_the_callers_style():
             assert matplotlib.colors.to_hex(fig.get_facecolor()) == "#ffffff" and fig.dpi == 80
             assert matplotlib.colors.to_hex(fig.axes[0].get_facecolor()) == "#ffffff"
         assert matplotlib.rcParams["figure.facecolor"] == "black" and matplotlib.rcParams["figure.dpi"] == 50
+
+
+#the burst pages: a low-frequency burst stacked cycle by cycle, a high-frequency burst joined pulse to pulse
+
+BURST_LAST = {1: 10, 2: 10, 3: 20, 4: 20, 5: 10} #a burst's last pulse: 10 per voice, 20 where the leads take turns
+BURST_TITLES = ["STN fires", "GPi fires", "taking turns, STN first", "taking turns, GPi first", "both fire together"]
+LATE = {"lead1": 1.0, "lead2": 0.5} #how large a made-up burst pulse is 40 ms after it, by lead
+
+
+def burst_waves(rate):
+    """
+    The made-up singles and the five variants of a burst, one channel on both leads. Every pulse has a size of its
+    own (its variant's, 1% more per pulse number), so a pulse drawn in another's place is seen. From 40 to 41 ms a
+    burst pulse holds 0.5 * (1 + variant / 10) * LATE[lead], so every panel's last pulse has its own largest value:
+    limits read from one panel, from a lead's five, or from the largest sample all differ. As in the block files,
+    a high-frequency burst that takes turns holds its last pulse only
+    """
+    parts = [wave(single, lead, (6, 5), SIZES[lead] * size) for single, size in PAIR_SINGLE_SIZES.items()
+             for lead in SIZES]
+    for v in range(1, 6):
+        numbers = [20] if rate == "hf" and v in (3, 4) else range(1, BURST_LAST[v] + 1)
+        for k in numbers:
+            for lead, size in SIZES.items():
+                w = wave(f"burst{rate}_{v}", lead, (6, 5), size * VARIANT_SIZES[v] * (1 + k / 100), pulse=k)
+                w.loc[(w["time_ms"] >= 40) & (w["time_ms"] <= 41), "value_mV"] = 0.5 * (1 + v / 10) * LATE[lead]
+                parts.append(w)
+    return pd.concat(parts, ignore_index=True)
+
+
+def burst_clocks(table):
+    #crosstalk_clocks' table for made-up bursts: a pulse is lined up on the single of the voice that fired it, which
+    #for an even pulse of a burst that takes turns is the second voice's
+    rows = table[["study_id", "block", "condition", "pulse", "channel", "lead"]].drop_duplicates()
+    samples = []
+    for condition, pulse, lead in zip(rows["condition"], rows["pulse"], rows["lead"]):
+        variant = int(condition.split("_")[1])
+        second = condition.startswith("burst") and variant in (3, 4) and pulse % 2 == 0
+        samples.append(float(CLOCKS[(SECOND_SINGLE if second else FIRST_SINGLE)[variant]][lead]))
+    return rows.assign(clock_sample=samples, fs=FS).reset_index(drop=True)
+
+
+def pulse_wave(table, condition, pulse, lead, hide=(-1.0, 2.5)):
+    #(times, values hidden from 1 ms before the pulse to 2.5 ms after it) of one made-up waveform
+    rows = table[(table["condition"] == condition) & (table["lead"] == lead)]
+    rows = rows[rows["pulse"].isna()] if pulse is None else rows[rows["pulse"] == pulse]
+    t, v = rows["time_ms"].to_numpy(), rows["value_mV"].to_numpy().copy()
+    v[(t >= hide[0]) & (t <= hide[1])] = np.nan
+    return t, v
+
+
+def turn_delay(lead, variant):
+    #where the second voice's pulse sits in a cycle: 11.54 ms after the first's, moved onto the first voice's clock
+    return 11.54 + MOVED[lead, variant] * STEP_MS
+
+
+def small_print_of(fig):
+    text, = [text.get_text() for text in fig.texts if text.get_gid() == "small print"]
+    return text.split("\n")
+
+
+def says(ax):
+    #what a panel says in words in its middle ("no waveform")
+    return [text.get_text() for text in ax.texts if text.get_gid() is None]
+
+
+def test_crosstalk_burst_lf_page_stacks_the_cycles():
+    table = burst_waves("lf")
+    fig = plots.crosstalk_burst_lf_page(table, "c6-c5", burst_clocks(table))
+    assert len(fig.axes) == 20 and (fig.get_figwidth(), fig.get_figheight()) == (17, 13)
+    for r, lead in enumerate(("lead1", "lead2")):
+        #what each stacked panel shows in blue, worked out here: (times in the cycle, values) per row
+        blue, gray = {}, {}
+        for variant in range(1, 6):
+            name, first, second = f"burstlf_{variant}", FIRST_SINGLE[variant], SECOND_SINGLE[variant]
+            blue[variant], gray[variant] = [], []
+            for k in range(1, 11):
+                if variant in (3, 4):
+                    #a cycle is a pulse of each voice. The first is drawn until the other's waveform starts, 2 ms
+                    #before the other's pulse. The other is drawn until the next cycle's waveform starts, 2 ms
+                    #before the first voice fires again at 23.07: on its own clock that is 23.07 - other - 2
+                    other = turn_delay(lead, variant)
+                    parts = [(2 * k - 1, 0.0, first, other - 2), (2 * k, other, second, 23.07 - other - 2)]
+                else: #a cycle is one pulse, until the next one's waveform starts 2 ms before 23.07
+                    parts = [(k, 0.0, first, 23.07 - 2)]
+                for pulse, at, single, end in parts:
+                    t, v = pulse_wave(table, name, pulse, lead)
+                    blue[variant].append((k - 1, t[t <= end] + at, v[t <= end]))
+                    ts, vs = pulse_wave(table, single, None, lead)
+                    shown = (ts > 2.5) & (ts <= end)
+                    gray[variant].append((k - 1, ts[shown] + at, vs[shown]))
+        sizes = np.abs(np.concatenate([v for lines in blue.values() for _, _, v in lines]))
+        step = 2.2 * float(np.percentile(sizes[np.isfinite(sizes)], 98))
+        assert 0.05 * SIZES[lead] < step < 0.25 * SIZES[lead]
+        for k, variant in enumerate(range(1, 6)):
+            stack, strip = fig.axes[10 * r + 2 * k], fig.axes[10 * r + 2 * k + 1]
+            np.testing.assert_allclose(stack.get_yticks(), [-row * step for row in range(10)])
+            names = [tick.get_text() for tick in stack.get_yticklabels()]
+            assert names == ([str(n) for n in range(1, 11)] if k == 0 else [])
+            assert stack.get_ylim() == pytest.approx((-9 * step - 1.5 * step, 1.3 * step))
+            assert stack.get_xlim() == pytest.approx((-2, 21.57))
+            turns = variant in (3, 4)
+            pulses = [(-1.0, 2.5)] + ([(turn_delay(lead, variant) - 1, turn_delay(lead, variant) + 2.5)] if turns else [])
+            assert hidden_patches(stack) == pytest.approx(pulses) #a band for each pulse of the cycle
+            drawn_blue, drawn_gray = traces(stack), marks(stack, "behind")
+            assert len(drawn_blue) == len(drawn_gray) == (20 if turns else 10)
+            for line, (row, t, v) in zip(drawn_blue, blue[variant]):
+                np.testing.assert_allclose(line.get_xdata(), t, atol=1e-12)
+                np.testing.assert_allclose(line.get_ydata(), v - row * step, atol=1e-15)
+            for line, (row, t, v) in zip(drawn_gray, gray[variant]):
+                np.testing.assert_allclose(line.get_xdata(), t, atol=1e-12)
+                np.testing.assert_allclose(line.get_ydata(), v - row * step, atol=1e-15)
+            #a row shows each moment of its cycle once: whatever the clocks, the last pulse of a row stops within a
+            #sample of where the next row's waveform starts, 21.07 ms into the cycle (a row starts at -2)
+            for line in (drawn_blue[1::2] if turns else drawn_blue):
+                assert 21.07 - STEP_MS < line.get_xdata()[-1] <= 21.07 + 1e-9
+            assert says(stack) == [] and stack.get_xlabel() == "time in the cycle (ms)"
+            #the strip: the last pulse's whole waveform and the single of its voice, in mV. The largest thing a
+            #lead's five strips show in blue is the both-together burst's 0.5 * 1.5 = 0.75 at 40 ms (half that on
+            #lead 2). Every strip of the lead has limits 15% over it: 0.8625
+            last, = traces(strip)
+            t, v = pulse_wave(table, f"burstlf_{variant}", BURST_LAST[variant], lead)
+            np.testing.assert_array_equal(last.get_xdata(), t)
+            np.testing.assert_array_equal(last.get_ydata(), v)
+            behind, = marks(strip, "behind")
+            ts, vs = pulse_wave(table, SECOND_SINGLE[variant], None, lead)
+            np.testing.assert_array_equal(behind.get_xdata(), ts[ts > 2.5])
+            np.testing.assert_array_equal(behind.get_ydata(), vs[ts > 2.5])
+            assert strip.get_xlim() == (-2, 60)
+            assert strip.get_ylim() == pytest.approx((-0.8625 * LATE[lead], 0.8625 * LATE[lead]))
+            assert hidden_patches(strip) == pytest.approx([(-1.0, 2.5)])
+            assert strip.get_xlabel() == "time after the last pulse (ms)"
+            assert strip.get_ylabel() == ("after the\nburst (mV)" if k == 0 else "")
+            #gray sets no limit: on lead 2 the single's 0.5 at 40 ms is over the strip's 0.43
+            assert (np.nanmax(behind.get_ydata()) > strip.get_ylim()[1]) == (lead == "lead2")
+        bar, = [text.get_text() for text in fig.axes[10 * r + 8].texts if text.get_gid() == "scale"]
+        assert bar == ("0.05 mV" if lead == "lead1" else "0.005 mV")
+    assert [fig.axes[2 * k].get_title() for k in range(5)] == BURST_TITLES
+    assert fig.axes[0].get_ylabel() == "recorded on the STN lead\ncycle of the burst"
+    assert fig.axes[10].get_ylabel() == "recorded on the GPi lead\ncycle of the burst"
+    assert fig.get_suptitle() == "s1 crosstalk: low-frequency bursts (43 Hz), channel 6-5"
+    assert [text.get_text() for text in fig.legends[0].get_texts()] == [
+        "the burst, pulse by pulse", "the single pulse of the same voice, alone"]
+    assert small_print_of(fig)[0].startswith("s1. Average of 15 runs, not de-artifacted.")
+    assert small_print_of(fig)[1] == "Each row is one cycle of the burst. The single's waveform ends at 48 ms."
+
+
+def test_crosstalk_burst_lf_page_the_second_voice_stops_where_the_next_cycle_starts():
+    #worked by hand for one panel. Lead 1 fires first (burstlf_3). On lead 1 the second voice's waveforms sit 5
+    #samples later than the first voice's (MOVED), so its pulse is at 11.54 + 5 * 0.04096 = 11.7448 ms in the cycle
+    table = burst_waves("lf")
+    fig = plots.crosstalk_burst_lf_page(table, "c6-c5", burst_clocks(table))
+    first, second = traces(fig.axes[4])[:2]
+    assert turn_delay("lead1", 3) == pytest.approx(11.7448)
+    #the first voice's pulse is drawn to 2 ms before that, 9.7448 ms: its last sample is number 237 (9.7075 ms)
+    assert first.get_xdata()[-1] == pytest.approx(237 * STEP_MS)
+    #the second voice's pulse has 23.07 - 11.7448 - 2 = 9.3252 ms on its own clock before the next cycle's waveform
+    #starts: its last sample is number 227 (9.2979 ms), drawn at 11.7448 + 9.2979 = 21.0427 ms. Cut at the
+    #programmed 11.54 - 2 = 9.54 ms it would run 5 samples on, to 21.25 ms, over the start of the next row
+    assert second.get_xdata()[-1] == pytest.approx(11.7448 + 227 * STEP_MS)
+    assert second.get_xdata()[0] == pytest.approx(11.7448 - 49 * STEP_MS) #a waveform starts 49 samples before
+    #where the second voice comes first on this lead's clocks (burstlf_4: 5 samples the other way) it has more
+    #room: 23.07 - (11.54 - 0.2048) - 2 = 9.7348 ms, sample 237
+    second = traces(fig.axes[6])[1]
+    assert second.get_xdata()[-1] == pytest.approx(11.54 - 5 * STEP_MS + 237 * STEP_MS)
+
+
+def test_crosstalk_burst_lf_page_what_is_missing():
+    table = burst_waves("lf")
+    clocks = burst_clocks(table)
+    #a pulse the block doesn't have leaves its place empty: cycle 2 of taking turns keeps its first voice's pulse
+    gone = (table["condition"] == "burstlf_3") & (table["pulse"] == 4) & (table["lead"] == "lead1")
+    fig = plots.crosstalk_burst_lf_page(table[~gone], "c6-c5", clocks, title="mine")
+    stack = fig.axes[4]
+    assert len(traces(stack)) == len(marks(stack, "behind")) == 19 and len(traces(fig.axes[14])) == 20
+    assert fig.get_suptitle() == "mine"
+    step = -stack.get_yticks()[1]
+    other = turn_delay("lead1", 3)
+    #rows 1 and 3 have both pulses. Row 2 has pulse 3 only, at the start of its cycle, and nothing after it
+    for line, (pulse, at, row) in zip(traces(stack)[:5], [(1, 0, 0), (2, other, 0), (3, 0, 1), (5, 0, 2),
+                                                           (6, other, 2)]):
+        t, v = pulse_wave(table, "burstlf_3", pulse, "lead1")
+        keep = t <= (other - 2 if pulse % 2 else 23.07 - other - 2)
+        np.testing.assert_allclose(line.get_xdata(), t[keep] + at, atol=1e-12)
+        np.testing.assert_allclose(line.get_ydata(), v[keep] - row * step, atol=1e-15)
+    #with no last pulse a strip says so, and shows no single alone. The lead's other strips still share their
+    #limits, now 15% over the next largest: taking turns with the GPi first, 0.5 * 1.4 = 0.70
+    gone = (table["condition"] == "burstlf_5") & (table["pulse"] == 10)
+    fig = plots.crosstalk_burst_lf_page(table[~gone], "c6-c5", clocks)
+    assert not traces(fig.axes[9]) and not marks(fig.axes[9], "behind") and says(fig.axes[9]) == ["no waveform"]
+    assert len(traces(fig.axes[8])) == 9 and says(fig.axes[8]) == [] and says(fig.axes[7]) == []
+    assert fig.axes[9].get_ylim() == fig.axes[1].get_ylim() == pytest.approx((-0.805, 0.805))
+    #a burst the table doesn't hold at all: its panel and its strip say so, with nothing gray in them
+    fig = plots.crosstalk_burst_lf_page(table[table["condition"] != "burstlf_2"], "c6-c5", clocks)
+    for ax in (fig.axes[2], fig.axes[3], fig.axes[12], fig.axes[13]):
+        assert not traces(ax) and not marks(ax, "behind") and says(ax) == ["no waveform"]
+    #a burst of one voice has nothing to put together, so a table of those needs no clock at all
+    same_voice = table[table["condition"].str.endswith(("_1", "_2", "_5"))]
+    for none in (clocks.iloc[:0], None):
+        fig = plots.crosstalk_burst_lf_page(same_voice, "c6-c5", none)
+        assert len(traces(fig.axes[0])) == 10 and not traces(fig.axes[4]) and says(fig.axes[4]) == ["no waveform"]
+    #only the second voice's pulses of a burst that takes turns: they sit where they do on the whole page, because
+    #the first voice's single has the clock its pulses would have
+    evens = table[(table["condition"] != "burstlf_3") | (table["pulse"] % 2 == 0)]
+    fig = plots.crosstalk_burst_lf_page(evens, "c6-c5", clocks)
+    lines = traces(fig.axes[4])
+    assert len(lines) == 10 and lines[0].get_xdata()[0] == pytest.approx(other - 49 * STEP_MS)
+    assert hidden_patches(fig.axes[4]) == pytest.approx([(-1.0, 2.5), (other - 1, other + 2.5)])
+    #one lead in the table is a page of that lead, and other conditions and channels are passed over
+    more = pd.concat([table[table["lead"] == "lead2"], wave("pp17_3", second_ms=4.81),
+                      wave("burstlf_1", "lead1", (7, 6), pulse=3)], ignore_index=True)
+    fig = plots.crosstalk_burst_lf_page(more, "c6-c5", clocks)
+    assert len(fig.axes) == 10 and fig.get_figheight() == 6.5
+    assert fig.axes[0].get_ylabel() == "recorded on the GPi lead\ncycle of the burst"
+
+
+def test_crosstalk_burst_lf_page_cuts_and_settings():
+    table = burst_waves("lf")
+    clocks = burst_clocks(table)
+    #a swing far past two rows is cut, and the page says so. A single that ends sooner than the others is named
+    spiked = table.copy()
+    spike = ((spiked["condition"] == "burstlf_2") & (spiked["pulse"] == 7) & (spiked["lead"] == "lead1")
+             & (spiked["time_ms"] >= 15) & (spiked["time_ms"] <= 15.2))
+    spiked.loc[spike, "value_mV"] = 5.0
+    spiked = spiked[(spiked["condition"] != "single_2") | (spiked["time_ms"] <= 40.01)]
+    fig = plots.crosstalk_burst_lf_page(spiked, "c6-c5", clocks)
+    assert small_print_of(fig)[1] == ("Each row is one cycle of the burst. The singles' waveforms end at 40 to 48 "
+                                      "ms. 1 blue trace is cut where it reaches more than 2 rows from its own "
+                                      "zero line.")
+    line = traces(fig.axes[2])[6] #cycle 7 of the GPi firing alone, recorded on lead 1
+    t, v = line.get_xdata(), line.get_ydata()
+    inside = (t >= 15) & (t <= 15.2)
+    assert inside.sum() == 5 and np.isnan(v[inside]).all() #the 5 samples of the swing are gone, and only they
+    assert np.isfinite(v[(t > 2.5) & ~inside]).all()
+    #tail_ms is how far the strips follow the last pulse. Nothing after 30 ms is shown, so the 0.75 at 40 ms no
+    #longer sets a lead's limits: the largest response does, 0.10 * 1.0 * 1.1 (pulse 10 of the STN alone), and
+    #nothing is said about where a single ends, because every single runs past the strip
+    fig = plots.crosstalk_burst_lf_page(table, "c6-c5", clocks, tail_ms=30.0)
+    strip = fig.axes[1]
+    assert strip.get_xlim() == (-2, 30) and strip.get_ylim() == pytest.approx((-1.15 * 0.11, 1.15 * 0.11))
+    assert traces(strip)[0].get_xdata()[-1] <= 30 and marks(strip, "behind")[0].get_xdata()[-1] <= 30
+    assert small_print_of(fig)[1] == "Each row is one cycle of the burst."
+    #spread is the step in typical sizes: half the spread, half the step, and the same scale bar
+    whole = plots.crosstalk_burst_lf_page(table, "c6-c5", clocks)
+    half = plots.crosstalk_burst_lf_page(table, "c6-c5", clocks, spread=1.1)
+    assert -half.axes[0].get_yticks()[1] == pytest.approx(-whole.axes[0].get_yticks()[1] / 2)
+    assert [text.get_text() for text in half.axes[8].texts if text.get_gid() == "scale"] == ["0.05 mV"]
+    #hide_ms is the span hidden around every pulse: the bands, the blue samples and where gray starts follow it
+    fig = plots.crosstalk_burst_lf_page(table, "c6-c5", clocks, hide_ms=(-0.5, 3.0))
+    other = turn_delay("lead1", 3)
+    assert hidden_patches(fig.axes[4]) == pytest.approx([(-0.5, 3.0), (other - 0.5, other + 3.0)])
+    t, v = pulse_wave(table, "burstlf_3", 1, "lead1", hide=(-0.5, 3.0))
+    np.testing.assert_allclose(traces(fig.axes[4])[0].get_ydata(), v[t <= other - 2], atol=1e-15)
+    assert marks(fig.axes[4], "behind")[0].get_xdata()[0] == pytest.approx(74 * STEP_MS) #the first sample after 3.0
+    assert small_print_of(fig)[0].count("from 0.5 ms before a pulse to 3 ms after it") == 1
+
+
+def test_crosstalk_burst_lf_page_refuses():
+    table = burst_waves("lf")
+    clocks = burst_clocks(table)
+    made = plt.get_fignums()
+    #where the leads take turns a cycle is put together from two clocks: both have to be there, and one voice's
+    #pulses can't sit on two
+    odd_one = clocks.copy()
+    odd_one.loc[(odd_one["condition"] == "burstlf_3") & (odd_one["pulse"] == 6) & (odd_one["lead"] == "lead1"),
+                "clock_sample"] += 1
+    other_patient = wave("single_1", "lead1", (7, 6), study="s2")
+    for wrong, said in [((table, "c6-c5", clocks.iloc[:0]), "clock_sample for burstlf_3 pulse 2 on lead1"),
+                        ((table, "c6-c5", clocks[clocks["pulse"] != 1]), "clock_sample for burstlf_3 pulse 1 on lead1"),
+                        ((table, "c6-c5", odd_one), "more than one sample"),
+                        ((table, "c6-c5", clocks.drop(columns="clock_sample")), "clock_sample"),
+                        ((table, "c6-c5", None), "clocks must be the table"),
+                        ((table, "c7-c6", clocks), "c7-c6"),
+                        ((table[table["condition"].str.startswith("single")], "c6-c5", clocks), "no pulse of a burstlf"),
+                        ((burst_waves("hf"), "c6-c5", clocks), "no pulse of a burstlf"),
+                        ((table.iloc[:0], "c6-c5", clocks), "no rows"),
+                        ((pd.concat([table, table]), "c6-c5", clocks), "more than once"),
+                        ((pd.concat([table, table.assign(block="crosstalk2")]), "c6-c5", clocks), "one block"),
+                        #another patient's rows are refused whatever they hold: here a channel the page passes over
+                        ((pd.concat([table, other_patient]), "c6-c5", clocks), "one block"),
+                        #a pulse number places a pulse, so it has to be one of the burst's
+                        ((pd.concat([table, wave("burstlf_1", pulse=11)]), "c6-c5", clocks), "burstlf_1 pulse 11"),
+                        ((pd.concat([table, wave("burstlf_3", pulse=21)]), "c6-c5", clocks), "burstlf_3 pulse 21"),
+                        ((pd.concat([table, wave("burstlf_2", pulse=2.5)]), "c6-c5", clocks), "burstlf_2 pulse 2.5"),
+                        ((pd.concat([table, wave("burstlf_2", pulse=None)]), "c6-c5", clocks), "not a pulse of")]:
+        with pytest.raises(ValueError, match=said):
+            plots.crosstalk_burst_lf_page(*wrong)
+    for wrong in (0, np.nan, None):
+        with pytest.raises(ValueError, match="spread"):
+            plots.crosstalk_burst_lf_page(table, "c6-c5", clocks, spread=wrong)
+    #a hidden span has to fit between where a waveform starts and where the next one does. From 3 ms before a
+    #pulse, the last ms of the pulse before it would show inside the band. To 9.5 ms after, the other voice's
+    #waveform (from 9.33 ms on lead 1, where it comes 11.33 ms after the first) would
+    for wrong in ((-3.0, 2.5), (-1.0, 9.5), (2.5, -1.0)):
+        with pytest.raises(ValueError, match="hide_ms"):
+            plots.crosstalk_burst_lf_page(table, "c6-c5", clocks, hide_ms=wrong)
+    assert plt.get_fignums() == made #none left open by a refusal
+
+
+def test_crosstalk_burst_hf_page_joins_the_pulses():
+    table = burst_waves("hf")
+    fig = plots.crosstalk_burst_hf_page(table, "c6-c5")
+    assert len(fig.axes) == 10 and (fig.get_figwidth(), fig.get_figheight()) == (17, 7.5)
+    for r, lead in enumerate(("lead1", "lead2")):
+        for k, variant in enumerate(range(1, 6)):
+            ax = panel(fig, r, k, 5)
+            name = f"bursthf_{variant}"
+            #worked by hand: time 0 is the last pulse. The artifact is hidden, so the largest things a lead shows
+            #in blue are the last pulses' values at 40 ms, 24 samples each: 0.75 (both together), 0.70 (taking
+            #turns, GPi first), 0.65 ... A lead shows about 8,400 samples, so its top 0.5% is 42 of them: the 24 at
+            #0.75 and 18 of the 24 at 0.70. The 99.5th percentile is 0.70, and the limits are 30% over it: 0.91
+            #(half on lead 2). The largest sample, 0.75, would give 0.975
+            assert ax.get_xlim() == (-76, 60)
+            assert ax.get_ylim() == pytest.approx((-0.91 * LATE[lead], 0.91 * LATE[lead]))
+            blue, pulses, absent = traces(ax), marks(ax, "pulse")[0], marks(ax, "absent")[0]
+            note = [text.get_text() for text in ax.texts if text.get_gid() == "absent"]
+            if variant in (3, 4): #taking turns: the last of the 20 pulses only, from time 0 on
+                line, = blue
+                t, v = pulse_wave(table, name, 20, lead)
+                np.testing.assert_array_equal(line.get_xdata(), t[t > 0])
+                np.testing.assert_array_equal(line.get_ydata(), v[t > 0])
+                assert hidden_patches(ax) == pytest.approx([(-1.0, 2.5)]) and list(pulses.get_xdata()) == [0.0]
+                #the 19 before it are marked in gray at their programmed times: the last pulse's own voice every
+                #7.69 ms before it (pulses 18, 16 ... 2), and the other voice 3.85 ms before each of its pulses
+                #(pulses 19, 17 ... 1), so 3.85 and 3.84 ms apart in turn. Pulse 1 is at -(9 * 7.69 + 3.85)
+                own = [-7.69 * j for j in range(1, 10)]
+                others = [-7.69 * j - 3.85 for j in range(10)]
+                np.testing.assert_allclose(sorted(absent.get_xdata()), sorted(own + others), atol=1e-12)
+                assert min(absent.get_xdata()) == pytest.approx(-73.06)
+                assert note == ["earlier pulses are not in the block file"]
+            else: #pulse n of 10 sits (n - 10) periods before 0, until the next one's waveform starts 2 ms before it
+                assert len(blue) == 10 and len(absent.get_xdata()) == 0 and note == []
+                for n, line in enumerate(blue, start=1):
+                    at = (n - 10) * 7.69
+                    t, v = pulse_wave(table, name, n, lead)
+                    keep = t <= (60 if n == 10 else 7.69 - 2)
+                    np.testing.assert_allclose(line.get_xdata(), t[keep] + at, atol=1e-12)
+                    np.testing.assert_array_equal(line.get_ydata(), v[keep])
+                np.testing.assert_allclose(pulses.get_xdata(), [(n - 10) * 7.69 for n in range(1, 11)])
+                assert hidden_patches(ax) == pytest.approx([((n - 10) * 7.69 - 1, (n - 10) * 7.69 + 2.5)
+                                                            for n in range(1, 11)])
+            np.testing.assert_allclose(pulses.get_ydata(), 0.92 * 0.91 * LATE[lead])
+            assert pulses.get_color() == plots.INK_COLOR and absent.get_color() == plots.BEHIND_COLOR
+            #gray: the single of the voice that fired last, alone, at time 0, from the end of its hidden span
+            behind, = marks(ax, "behind")
+            ts, vs = pulse_wave(table, SECOND_SINGLE[variant], None, lead)
+            np.testing.assert_array_equal(behind.get_xdata(), ts[ts > 2.5])
+            np.testing.assert_array_equal(behind.get_ydata(), vs[ts > 2.5])
+            assert says(ax) == []
+    assert [panel(fig, 0, k, 5).get_title() for k in range(5)] == BURST_TITLES
+    assert panel(fig, 0, 0, 5).get_ylabel() == "recorded on the STN lead (mV)"
+    assert panel(fig, 1, 0, 5).get_ylabel() == "recorded on the GPi lead (mV)"
+    assert [panel(fig, 1, k, 5).get_xlabel() for k in range(5)] == ["time after the last pulse (ms)"] * 5
+    assert panel(fig, 0, 0, 5).get_xlabel() == ""
+    assert fig.get_suptitle() == "s1 crosstalk: high-frequency bursts (130 Hz), channel 6-5"
+    assert [text.get_text() for text in fig.legends[0].get_texts()] == [
+        "the burst and what follows it", "the single pulse alone, at the last pulse"]
+    assert small_print_of(fig)[1] == ("Marks along the top are the pulses. Pulses are joined in the order "
+                                      "delivered, so steps can appear at the joins. The single's waveform ends "
+                                      "at 48 ms.")
+
+
+def test_crosstalk_burst_hf_page_what_is_missing_and_what_is_refused():
+    table = burst_waves("hf")
+    before = plt.get_fignums()
+    #a pulse with no waveform is a gray mark and a gap, and the panel says what a gray mark is
+    gone = (table["condition"] == "bursthf_1") & (table["pulse"] == 4) & (table["lead"] == "lead1")
+    fig = plots.crosstalk_burst_hf_page(table[~gone], "c6-c5", title="mine")
+    ax = panel(fig, 0, 0, 5)
+    assert len(traces(ax)) == 9 and list(marks(ax, "absent")[0].get_xdata()) == pytest.approx([-6 * 7.69])
+    assert len(marks(ax, "pulse")[0].get_xdata()) == 9 and len(hidden_patches(ax)) == 9
+    assert [text.get_text() for text in ax.texts if text.get_gid() == "absent"] == [
+        "a gray mark: that pulse has no waveform here"]
+    assert traces(ax)[3].get_xdata()[0] == pytest.approx(-5 * 7.69 - 49 * STEP_MS) #pulse 5 comes after pulse 3
+    assert fig.get_suptitle() == "mine"
+    #a table that does hold an earlier pulse of a burst that takes turns: still only the last is drawn, and the
+    #panel doesn't say the block file lacks them
+    more = pd.concat([table, wave("bursthf_3", pulse=19, size=7.0)], ignore_index=True)
+    fig = plots.crosstalk_burst_hf_page(more, "c6-c5")
+    ax = panel(fig, 0, 2, 5)
+    line, = traces(ax)
+    t, v = pulse_wave(table, "bursthf_3", 20, "lead1")
+    np.testing.assert_array_equal(line.get_ydata(), v[t > 0])
+    assert len(marks(ax, "absent")[0].get_xdata()) == 19
+    assert [text.get_text() for text in ax.texts if text.get_gid() == "absent"] == ["earlier pulses are not drawn"]
+    #a burst with no pulse this page draws (none at all, or where the leads take turns no last pulse): its panel
+    #says so, with no marks and no single in it
+    none = table[(table["condition"] != "bursthf_2") & ((table["condition"] != "bursthf_4") | (table["lead"] != "lead2"))]
+    fig = plots.crosstalk_burst_hf_page(pd.concat([none, wave("bursthf_4", "lead2", pulse=19)]), "c6-c5")
+    for ax in (panel(fig, 0, 1, 5), panel(fig, 1, 1, 5), panel(fig, 1, 3, 5)):
+        assert not traces(ax) and not marks(ax, "behind") and says(ax) == ["no waveform"]
+        assert len(marks(ax, "pulse")[0].get_xdata()) == len(marks(ax, "absent")[0].get_xdata()) == 0
+        assert hidden_patches(ax) == [] and not [text for text in ax.texts if text.get_gid() == "absent"]
+    assert says(panel(fig, 0, 3, 5)) == [] and len(traces(panel(fig, 0, 3, 5))) == 1
+    #no single, no gray. One lead, one row of panels. tail_ms is how far the last pulse is followed
+    one = table[(table["lead"] == "lead2") & (table["condition"] != "single_2")]
+    fig = plots.crosstalk_burst_hf_page(one, "c6-c5", tail_ms=30.0)
+    assert len(fig.axes) == 5 and fig.get_figheight() == 3.75 and fig.axes[0].get_xlim() == (-76, 30)
+    assert not marks(fig.axes[1], "behind") and len(marks(fig.axes[0], "behind")) == 1
+    assert max(traces(fig.axes[0])[-1].get_xdata()) <= 30
+    #nothing after 30 ms is shown, so the late values no longer set the limits: the response does (0.10 x 0.1 x 1.1),
+    #and nothing is said about where a single ends
+    assert fig.axes[0].get_ylim()[1] < 0.05
+    assert small_print_of(fig)[1].endswith("so steps can appear at the joins.")
+    #hide_ms moves the bands, the hidden samples and where gray starts
+    fig = plots.crosstalk_burst_hf_page(table, "c6-c5", hide_ms=(-0.5, 3.0))
+    ax = panel(fig, 0, 0, 5)
+    assert hidden_patches(ax)[-1] == pytest.approx((-0.5, 3.0))
+    t, v = pulse_wave(table, "bursthf_1", 10, "lead1", hide=(-0.5, 3.0))
+    np.testing.assert_array_equal(traces(ax)[-1].get_ydata(), v)
+    assert marks(ax, "behind")[0].get_xdata()[0] == pytest.approx(74 * STEP_MS)
+    made = plt.get_fignums()
+    assert len(made) == len(before) + 5
+    other_patient = wave("single_1", "lead1", (7, 6), study="s2")
+    for wrong, said in [((table[table["condition"].str.startswith("single")], "c6-c5"), "no pulse of a bursthf"),
+                        ((burst_waves("lf"), "c6-c5"), "no pulse of a bursthf"),
+                        #a burst that takes turns with only an earlier pulse: nothing of it is drawn
+                        ((pd.concat([table[table["condition"].str.startswith("single")],
+                                     wave("bursthf_3", pulse=19)]), "c6-c5"), "that this page draws"),
+                        ((table, "c7-c6"), "c7-c6"), ((table.iloc[:0], "c6-c5"), "no rows"),
+                        ((table.drop(columns="time_ms"), "c6-c5"), "time_ms"),
+                        ((pd.concat([table, table]), "c6-c5"), "more than once"),
+                        ((pd.concat([table, table.assign(study_id="s2")]), "c6-c5"), "one block"),
+                        ((pd.concat([table, other_patient]), "c6-c5"), "one block"),
+                        ((pd.concat([table, wave("bursthf_3", pulse=21)]), "c6-c5"), "bursthf_3 pulse 21"),
+                        ((pd.concat([table, wave("bursthf_5", pulse=11)]), "c6-c5"), "bursthf_5 pulse 11"),
+                        ((pd.concat([table, wave("bursthf_1", pulse=1.5)]), "c6-c5"), "bursthf_1 pulse 1.5")]:
+        with pytest.raises(ValueError, match=said):
+            plots.crosstalk_burst_hf_page(*wrong)
+    #a hidden span has to fit between where a waveform starts (2 ms before its pulse) and where the next one
+    #does (7.69 - 2 = 5.69 ms after it)
+    for wrong in ((-3.0, 2.5), (-1.0, 6.0)):
+        with pytest.raises(ValueError, match="hide_ms"):
+            plots.crosstalk_burst_hf_page(table, "c6-c5", hide_ms=wrong)
+    assert plt.get_fignums() == made #none left open by a refusal
+
+
+def test_burst_pages_close_their_figure_and_keep_their_own_look(monkeypatch):
+    lf, hf = burst_waves("lf"), burst_waves("hf")
+    #a caller with a dark style still gets the page's white paper, and keeps their own settings afterwards
+    with matplotlib.rc_context({"figure.facecolor": "black", "axes.facecolor": "black", "figure.dpi": 50}):
+        for fig in (plots.crosstalk_burst_lf_page(lf, "c6-c5", burst_clocks(lf)),
+                    plots.crosstalk_burst_hf_page(hf, "c6-c5")):
+            assert matplotlib.colors.to_hex(fig.get_facecolor()) == "#ffffff" and fig.dpi == 80
+            assert matplotlib.colors.to_hex(fig.axes[0].get_facecolor()) == "#ffffff"
+        assert matplotlib.rcParams["figure.facecolor"] == "black" and matplotlib.rcParams["figure.dpi"] == 50
+    #something goes wrong after the figure is made: it is closed, and the caller's style is as it was
+    before, size = plt.get_fignums(), matplotlib.rcParams["font.size"]
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("the drawing broke")
+
+    monkeypatch.setattr(plots, "_finish_page", broken)
+    with pytest.raises(RuntimeError, match="the drawing broke"):
+        plots.crosstalk_burst_lf_page(lf, "c6-c5", burst_clocks(lf))
+    with pytest.raises(RuntimeError, match="the drawing broke"):
+        plots.crosstalk_burst_hf_page(hf, "c6-c5")
+    assert plt.get_fignums() == before and matplotlib.rcParams["font.size"] == size
