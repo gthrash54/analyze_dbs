@@ -41,6 +41,7 @@ fig.savefig("name.png") or "name.pdf". In a script that makes many figures, clos
 """
 import numbers
 import re
+import textwrap
 
 import matplotlib
 import matplotlib.pyplot as plt
@@ -595,8 +596,9 @@ def _room_for_counts(axes, tables) -> None:
             ax.set_ylim(low - 0.16 * span, high + 0.06 * span)
 
 
-def _draw_patient_table(ax, table, labels: dict, colors: dict, mean: bool) -> dict:
-    #draws a _patient_table: a line per row over the columns at 0, 1, 2 ..., the mean of the rows, and the counts
+def _draw_patient_table(ax, table, labels: dict, colors: dict, mean: bool, ends: float = 0.5) -> dict:
+    #draws a _patient_table: a line per row over the columns at 0, 1, 2 ..., the mean of the rows, and the counts.
+    #ends is the room at each end of the x axis, in steps between ticks
     positions = np.arange(table.shape[1])
     lines = {}
     for name, values in zip(table.index, table.to_numpy(float)):
@@ -606,14 +608,34 @@ def _draw_patient_table(ax, table, labels: dict, colors: dict, mean: bool) -> di
     if mean:
         mean_line, = ax.plot(positions, table.mean(axis=0).to_numpy(float), color=MEAN_COLOR, linewidth=2.2,
                              marker="o", markersize=5.5, label="mean", zorder=3, gid="mean")
+    #the counts are a row of numbers under their points, named once by an "n" left of the first: "n = 2" under
+    #every point runs into its neighbor where the ticks are close
+    first = None
     for position, count in zip(positions, table.notna().sum(axis=0)):
         if count != len(table):
-            ax.annotate(f"n = {count}", (position, 0), xycoords=("data", "axes fraction"), xytext=(0, 2),
-                        textcoords="offset points", ha="center", va="bottom", fontsize=7, color=MARK_COLOR,
-                        gid="count")
+            note = ax.annotate(str(count), (position, 0), xycoords=("data", "axes fraction"), xytext=(0, 2),
+                               textcoords="offset points", ha="center", va="bottom", fontsize=7, color=MARK_COLOR,
+                               gid="count")
+            first = note if first is None else first
+    if first is not None:
+        ax.annotate("n", (0, 0), xycoords=first, xytext=(-2, 0), textcoords="offset points", ha="right",
+                    va="bottom", fontsize=7, color=MARK_COLOR, gid="count_name")
     ax.set_xticks(positions, [str(labels.get(name, name)) for name in table.columns])
-    ax.set_xlim(-0.5, len(positions) - 0.5)
+    ax.set_xlim(-ends, len(positions) - 1 + ends)
     return {"patients": lines, "mean": mean_line}
+
+
+def _patient_legend(fig, patients: list, colors: dict) -> None:
+    #the legend of a figure of patients' lines: the patients that have a color, one entry for the gray ones, and
+    #the mean
+    handles = [Line2D([], [], color=colors[p], marker="o", markersize=3.5, linewidth=1.0, label=str(p))
+               for p in patients if p in colors]
+    if len(handles) < len(patients):
+        handles.append(Line2D([], [], color=PATIENT_COLOR, marker="o", markersize=3.5, linewidth=1.0,
+                              label="another patient" if handles else "a patient"))
+    handles.append(Line2D([], [], color=MEAN_COLOR, marker="o", markersize=5.5, linewidth=2.2,
+                          label="mean of the patients\nwith a value there"))
+    fig.legend(handles=handles, loc="outside right upper")
 
 
 def draw_patient_lines(ax, data, x: str, y: str, *, order=None, labels=None, colors=None, mean: bool = True,
@@ -630,8 +652,9 @@ def draw_patient_lines(ax, data, x: str, y: str, *, order=None, labels=None, col
     Returns: {"patients": {patient: its line}, "mean": the mean's line, or None}, patients in sorted order
     The patients are the ones with a row at a value of x that is drawn. One with no value at an x (no row there, or
     NaN) has a gap there, and the mean at that x is over the patients that have one. Where that isn't every patient
-    in the panel, the count is written at the foot of the panel, and the y limits are set to leave a band under the
-    values for it (otherwise they are matplotlib's)
+    in the panel, the count is written at the foot of the panel under its point, in a row named once by an "n"
+    left of its first number, and the y limits are set to leave a band under the values for it (otherwise they are
+    matplotlib's)
     The mean's line joins means that can be over different patients. Between two values of x where the count
     changes, its slope mixes a change in the values with a change in who is counted, and can even point the other
     way from the patients that have both: read the patients' lines there, not the mean's
@@ -789,14 +812,7 @@ def crosstalk_measure_grid(data, value: str = "rms", conditions=None, *, ylabel=
                     _room_for_counts(axes[r], [tables[lead, pair] for pair in pairs])
             count = f"{len(patients)} patient{'' if len(patients) == 1 else 's'}"
             fig.suptitle(title if title is not None else f"crosstalk {value}: {count}")
-            handles = [Line2D([], [], color=colors[p], marker="o", markersize=3.5, linewidth=1.0, label=str(p))
-                       for p in patients if p in colors]
-            if len(handles) < len(patients):
-                handles.append(Line2D([], [], color=PATIENT_COLOR, marker="o", markersize=3.5, linewidth=1.0,
-                                      label="another patient" if handles else "a patient"))
-            handles.append(Line2D([], [], color=MEAN_COLOR, marker="o", markersize=5.5, linewidth=2.2,
-                                  label="mean of the patients\nwith a value there"))
-            fig.legend(handles=handles, loc="outside right upper")
+            _patient_legend(fig, patients, colors)
             fig.draw_without_rendering()
     except Exception:
         plt.close(fig)
@@ -1605,6 +1621,387 @@ def crosstalk_burst_hf_page(data, pair: str, *, tail_ms: float = TAIL_MS, hide_m
                           "appear at the joins." + _single_ends(traces, leads, tail_ms)],
                          ("the burst and what follows it", "the single pulse alone, at the last pulse"))
             fig.draw_without_rendering()
+    except Exception:
+        plt.close(fig)
+        raise
+    return fig
+
+
+#the increment figures
+
+#a stim contact keeps its color in every figure (the first three fixed slots)
+STIM_COLORS = {"stim2": CATEGORICAL[0], "stim3": CATEGORICAL[1], "stim4": CATEGORICAL[2]}
+#the room at each end of the depth axis of increment_measure_grid, in steps between depths: left of the first depth
+#it holds the "n" that names the row of counts, also where that depth's count has two digits and there are seven
+DEPTH_ENDS = 0.7
+
+
+def _numbered(name, kind: str):
+    #the number in a label like depth3 or stim2 (kind: "depth", "stim"). None for any other name
+    found = re.fullmatch(rf"{kind}(\d+)", str(name))
+    return int(found[1]) if found else None
+
+
+def _number_order(name, kind: str) -> tuple:
+    #depth2 before depth10: by the number in the name. Any other name after them, by name
+    number = _numbered(name, kind)
+    return (0, number, "") if number is not None else (1, 0, str(name))
+
+
+def _stim_name(stim) -> str:
+    #stim2 -> "contact 2". Any other name as it is
+    number = _numbered(stim, "stim")
+    return str(stim) if number is None else f"contact {number}"
+
+
+def _stim_colors(stims: list) -> dict:
+    #a color for every stim contact of a figure: its own (STIM_COLORS), or for another name a fixed slot not taken
+    free = [color for color in CATEGORICAL if color not in STIM_COLORS.values()]
+    other = [stim for stim in stims if stim not in STIM_COLORS]
+    if len(other) > len(free):
+        raise ValueError(f"{len(other)} stim contacts besides stim2, stim3 and stim4, and {len(free)} colors left "
+                         f"for them: draw fewer in one figure")
+    return {**STIM_COLORS, **dict(zip(other, free))}
+
+
+def _increment_setup(data, what: str, columns, depths) -> tuple:
+    """
+    What both increment figures check before anything else
+    Input: data: an increment table; what: the figure's name, for the messages; columns: the label columns the
+        figure draws one value of; depths: the depths asked for, or None for all
+    Returns: ({column: its one value}, the rows of the depths drawn, the depths in order). A stage or stimulating
+        column, when the table has one, has to hold one value too. Depths go by the number in their name (depth2
+        before depth10), other names after them
+    Raises ValueError for a column missing, no rows, a column that holds two values (a figure draws one increment,
+        one recording lead, one branch, one condition) or none, a row with no depth, stim contact or channel, no
+        depth asked for, a depth asked for twice or that the table doesn't hold, or two depths drawn that have the
+        same number (depth1 and depth01)
+    """
+    for column in ("depth", "stim_contact", "channel", *columns):
+        if column not in data.columns:
+            raise ValueError(f"the table has no {column!r} column (it has: {', '.join(map(str, data.columns))})")
+    if len(data) == 0:
+        raise ValueError("no rows to draw")
+    one = {}
+    for column in (*columns, *(c for c in ("stage", "stimulating") if c in data.columns)):
+        held = _distinct(data[column])
+        if len(held) != 1:
+            raise ValueError(f"{what} draws one {column}, and this table holds {len(held)} "
+                             f"({', '.join(map(str, held[:4]))}): pick one")
+        if held[0] is None and column in columns:
+            raise ValueError(f"the rows have no {column}: every row needs one")
+        one[column] = held[0]
+    for column in ("stim_contact", "channel"):
+        _labels(data, column)
+    held = sorted(_labels(data.drop_duplicates("depth"), "depth"), key=lambda depth: _number_order(depth, "depth"))
+    depths = held if depths is None else list(depths)
+    if not depths:
+        raise ValueError("no depth asked for")
+    twice = sorted({str(depth) for depth in depths if depths.count(depth) > 1})
+    if twice:
+        raise ValueError(f"{', '.join(twice)} is asked for twice")
+    missing = [str(depth) for depth in depths if depth not in held]
+    if missing:
+        raise ValueError(f"no rows for {', '.join(missing)} (the table holds: {', '.join(map(str, held))})")
+    numbers = [_numbered(depth, "depth") for depth in depths]
+    same = sorted(str(depth) for depth, number in zip(depths, numbers)
+                  if number is not None and numbers.count(number) > 1)
+    if same:
+        raise ValueError(f"{', '.join(same)} have the same number, and a depth is drawn by its number: rename one")
+    return one, data[data["depth"].isin(depths)], depths
+
+
+def _take_name(block, increment, depth, retake=None) -> str:
+    #what a block's name says after its increment and depth: "increment2_depth5_v2" -> "v2", a take, or whatever
+    #else sets the block apart (a contact, a note). "" for the plain name. A block named another way goes by its
+    #retake mark, when the table has one
+    plain, block = f"increment{increment}_{depth}", str(block)
+    if block == plain:
+        return ""
+    if block.startswith(f"{plain}_"):
+        return block[len(plain) + 1:]
+    return "" if retake is None or pd.isna(retake) else str(retake).strip()
+
+
+def _fit_title(fig, title) -> None:
+    #breaks a title that is wider than its figure into lines that fit, so a figure of one or two columns still says
+    #what it shows. The figure has to be laid out already, and is laid out again when the title changes
+    width, room = title.get_window_extent().width, 0.94 * fig.bbox.width
+    if width > room:
+        lines = title.get_text().split("\n")
+        chars = max(20, int(max(len(line) for line in lines) * room / width))
+        title.set_text("\n".join(piece for line in lines for piece in textwrap.wrap(line, chars) or [""]))
+        fig.draw_without_rendering()
+
+
+def _increment_words(one: dict, lead_words: str) -> str:
+    #what an increment figure's title says after the patient or the measure: the condition, the branch when it
+    #isn't the de-artifacted one, the lead that recorded and whether it is the one that stimulates
+    branch = {"deartifacted": "", "not_deartifacted": ", not de-artifacted"}.get(one["branch"], f", {one['branch']}")
+    stimulating = one.get("stimulating")
+    role = ""
+    if isinstance(stimulating, (bool, np.bool_)):
+        role = ", the lead that stimulates" if stimulating else " while the other lead stimulates"
+    return f"{one['condition']}{branch}: recorded on {lead_words}{role}"
+
+
+def increment_grid(data, depths=None, *, xlim=XLIM_MS, ylim=None, sharey: str = "column", title=None,
+                   panel_size=(2.3, 1.4)) -> Figure:
+    """
+    One patient's increment waveforms depth by depth: a row per depth, a column per recording channel, and in each
+    panel a line per stimulating contact (draw_waveforms)
+    Input: data: rows of merge.increment_waveforms for one patient, one increment, one recording lead, one branch
+        and one condition, with one take of every stim contact at a depth; depths: the rows, in order (default:
+        every depth in the table, by its number); xlim: the time window in ms; ylim: None (from sharey), a number
+        or (low, high) for every panel, or {pair: number or (low, high)} for each column; sharey, used when ylim
+        is None: "column" (a channel's panels share limits, PAD over the largest response_limit in the column, so
+        sizes compare down the depths), "all" (one for the whole figure) or "none" (each panel its own, so every
+        shape shows and sizes don't compare); title: the figure's title; panel_size: (width, height) of one panel
+        in inches
+    Returns: the Figure. Columns are the channels in the table, her ERNA pairs in her order. A row's label is its
+        depth, with what the block's name says after its depth when that is anything ("depth 1 (v2)" for
+        increment1_depth1_v2), or the contacts that come from such a block when only some do ("v2: contact 4").
+        A stim contact keeps its color in every panel (STIM_COLORS). The title says the patient, the increment,
+        the condition, the lead that recorded and whether that lead is the one stimulating, on more lines where
+        the figure is narrow. A panel with no rows says "no waveform"
+    On the lead that stimulates, a pair of the lower ring is recorded only while the contact that isn't in it
+    stimulates, so its column has one line. Time 0 is where preprocess_dbs lined the waveform up: the artifact's
+    peak as it found it, the same time 0 as the measures'. In the de-artifacted branch every condition is cut at
+    its single's peak, so a condition that was lined up on another feature of the artifact is not exactly at 0
+    (preprocess_dbs warns of it in the block's file). Every waveform has one pulse in it. A pair's
+    ("paired_<gap>_1") is preprocess_dbs's estimate of what its second pulse did: in both branches the single is
+    taken off the pair and the pair is moved back by its gap, so time 0 is the second pulse and the gap in the
+    name is not a time in the waveform. The limits are read 3 to 20 ms after the pulse (response_limit): what is
+    left of the artifact before that runs off the panel, also in the de-artifacted branch
+    A depth can be spread over two blocks that hold different stim contacts (in the real tables the second file,
+    mostly named v2, goes on where the first stopped): the row draws both. Two blocks with the same stim contact
+    at one depth are two takes of it, and the caller picks one
+    Nothing is averaged or combined: every line is one waveform of the table
+    Raises ValueError, with no figure left open, for no rows, a column missing, more than one patient, increment,
+        recording lead, branch or condition, or rows with none, a stim contact with more than one block at a depth
+        (two takes: the message names the blocks), a depth asked for twice or that the table doesn't hold, an
+        unknown sharey, a ylim dict without one of the channels, a column or figure with no response to set its
+        limits from, more stim contacts than colors, or anything draw_waveforms refuses
+    """
+    for column in ("block", "time_ms", "value_mV"):
+        if column not in data.columns:
+            raise ValueError(f"the table has no {column!r} column (it has: {', '.join(map(str, data.columns))})")
+    one, data, depths = _increment_setup(data, "increment_grid",
+                                         ("study_id", "increment", "lead", "branch", "condition"), depths)
+    if sharey not in ("column", "all", "none"):
+        raise ValueError(f"sharey must be 'column', 'all' or 'none', not {sharey!r}")
+    #one take of every stim contact at a depth, and each row's name: its depth, and which contacts come from a block
+    #whose name says more than its depth
+    takes = data[["depth", "stim_contact", "block", *(["retake"] if "retake" in data.columns else [])]]
+    takes = takes.drop_duplicates(["depth", "stim_contact", "block"])
+    names = {}
+    for depth in depths:
+        rows = takes[takes["depth"] == depth]
+        marked = {}
+        for stim in sorted(pd.unique(rows["stim_contact"]), key=lambda stim: _number_order(stim, "stim")):
+            mine = rows[rows["stim_contact"] == stim]
+            if len(mine) > 1:
+                raise ValueError(f"{depth} {_stim_name(stim)} has {len(mine)} blocks "
+                                 f"({', '.join(sorted(map(str, mine['block'])))}): a line is one take, so pick one")
+            mark = _take_name(mine["block"].iloc[0], one["increment"], depth,
+                              mine["retake"].iloc[0] if "retake" in mine else None)
+            if mark:
+                marked.setdefault(mark, []).append(_stim_name(stim))
+        number = _numbered(depth, "depth")
+        lines = [str(depth) if number is None else f"depth {number}"]
+        for mark, contacts in marked.items():
+            if len(contacts) == rows["stim_contact"].nunique():
+                lines[0] += f" ({mark})"
+            else:
+                lines.append(f"{mark}: {', '.join(contacts)}")
+        names[depth] = "\n".join(lines)
+    data = data.assign(_pair=data["channel"].map(pair_name))
+    pairs = sorted(pd.unique(data["_pair"]), key=_pair_order)
+    if isinstance(ylim, dict) and any(pair not in ylim for pair in pairs):
+        raise ValueError(f"ylim has no limit for {', '.join(pair for pair in pairs if pair not in ylim)}")
+    stims = sorted(pd.unique(data["stim_contact"]), key=lambda stim: _number_order(stim, "stim"))
+    colors = _stim_colors(stims)
+    held = {key: part.drop(columns="_pair") for key, part in data.groupby(["depth", "_pair"], sort=False)}
+    cells = {(depth, pair): held.get((depth, pair)) for depth in depths for pair in pairs}
+    #each panel's limits: given, or from the largest response of the panels that share them
+    sizes = {key: np.nan if cell is None else response_limit(cell) for key, cell in cells.items()}
+    limits = {}
+    for (depth, pair), size in sizes.items():
+        if ylim is not None:
+            limits[depth, pair] = _limits(ylim[pair] if isinstance(ylim, dict) else ylim, np.nan, "")
+        elif sharey == "none":
+            limits[depth, pair] = None if cells[depth, pair] is None else _limits(None, size, f"{depth} {pair}")
+        else:
+            shared = [s for (_, other), s in sizes.items() if (other == pair or sharey == "all") and np.isfinite(s)]
+            limits[depth, pair] = _limits(None, max(shared, default=np.nan),
+                                          pair if sharey == "column" else "the figure")
+    lead_words = _lead_name(one["lead"], _lead_targets(data))
+    #panels are linked where their limits are the same, so a zoom in a notebook moves all of them together
+    linked = "col" if ylim is not None or sharey == "column" else (sharey == "all")
+    fig = _new_figure(panel_size[0] * len(pairs) + 1.6, panel_size[1] * len(depths) + 1.1)
+    try:
+        with matplotlib.rc_context(STYLE):
+            axes = fig.subplots(len(depths), len(pairs), squeeze=False, sharex=True, sharey=linked)
+            for r, depth in enumerate(depths):
+                for k, pair in enumerate(pairs):
+                    ax, cell = axes[r, k], cells[depth, pair]
+                    if cell is not None:
+                        order = sorted(pd.unique(cell["stim_contact"]), key=lambda stim: _number_order(stim, "stim"))
+                        draw_waveforms(ax, cell, "stim_contact", order=order,
+                                       colors={stim: colors[stim] for stim in order},
+                                       labels={stim: _stim_name(stim) for stim in order}, xlim=xlim,
+                                       ylim=limits[depth, pair], xlabel=None, ylabel=None)
+                    else:
+                        ax.text(0.5, 0.5, "no waveform", transform=ax.transAxes, ha="center", va="center",
+                                color=MARK_COLOR)
+                        ax.set_xlim(xlim)
+                        if limits[depth, pair] is not None:
+                            ax.set_ylim(limits[depth, pair])
+                    if r == 0:
+                        ax.set_title(pair)
+                    if k == 0:
+                        ax.set_ylabel(f"{names[depth]}\nmV")
+            pair = str(one["condition"]).startswith("paired_") #its second pulse is the one at time 0
+            fig.supxlabel(f"time after the {'second ' if pair else ''}pulse (ms)")
+            said = fig.suptitle(title if title is not None else
+                                f"{one['study_id']} increment {one['increment']}, "
+                                f"{_increment_words(one, lead_words)}")
+            fig.legend(handles=[Line2D([], [], color=colors[stim], label=_stim_name(stim)) for stim in stims],
+                       loc="outside right upper", title="stimulating")
+            fig.draw_without_rendering() #lays the figure out and makes its ticks now, while STYLE is in force
+            _fit_title(fig, said)
+    except Exception:
+        plt.close(fig) #a figure that was refused part way isn't left open to show up half drawn
+        raise
+    return fig
+
+
+def _lead_of_patients(data, lead) -> str:
+    #a recording lead for a figure of many patients: "lead 1 (STN)" when every patient's sits in one target,
+    #"lead 1 (GPi in 3 patients, STN in 15)" when they differ, so a mean isn't read as one target's, and "lead 1"
+    #when the table doesn't say. A patient the table gives no target for is counted too ("no target given for 1")
+    name = _lead_name(lead, {})
+    if "target" not in data.columns:
+        return name
+    held = data[["study_id", "target"]].drop_duplicates()
+    held = held.assign(target=held["target"].fillna("").astype(str).str.strip().str.lower())
+    named = held[held["target"] != ""]
+    counts = named.groupby("target")["study_id"].nunique()
+    if len(counts) == 0:
+        return name
+    blank = len(set(held["study_id"]) - set(named["study_id"]))
+    words = [TARGET_NAMES.get(target, target.upper()) for target in counts.index]
+    if len(counts) == 1 and not blank:
+        return f"{name} ({words[0]})"
+    parts = [f"{words[0]} in {counts.iloc[0]} patient{'' if counts.iloc[0] == 1 else 's'}"]
+    parts += [f"{word} in {n}" for word, n in zip(words[1:], counts.iloc[1:])]
+    return f"{name} ({', '.join(parts + ([f'no target given for {blank}'] if blank else []))})"
+
+
+def increment_measure_grid(data, value: str = "rms", depths=None, *, ylabel=None, title=None, colors=None,
+                           sharey: str = "row", panel_size=(1.9, 1.9)) -> Figure:
+    """
+    One increment measure across patients, by depth: a row per stimulating contact, a column per recording channel,
+    and in each panel every patient's value joined by a line down the depths, with the mean of the patients
+    (draw_patient_lines)
+    Input: data: rows of an increment measure table (the release's erna_mV.csv or erna_z.csv, or one units of
+        merge_blocks) for one increment, one recording lead, one branch and one condition: one row per (patient,
+        depth, stim contact, channel); value: the measure's column (rms, n_peaks, freq, latencies_1, amplitudes_1,
+        coastline ...); depths: the x axis, in order (default: every depth in the table, by its number); ylabel:
+        what the value is, with its units (default: the column's name. The table doesn't say whether it is in mV
+        or z); title: the figure's title; colors: {patient: color} (default: with 8 patients or fewer each has a
+        fixed color, in sorted order, and with more they are all one gray. A patient left out of a dict given is
+        gray: {} for all gray, one entry to pick a patient out); sharey: "row" (a stim contact's panels share
+        their y axis, so the channels compare along a row) or "none"; panel_size: (width, height) of one panel in
+        inches
+    Returns: the Figure. A tick is a depth's number. Columns are the channels in the table, her ERNA pairs in her
+        order. The title says the increment, the measure, the condition, the lead that recorded (with its target,
+        or how many patients have each target when they differ), whether that lead is the one stimulating, and how
+        many patients are drawn, on more lines where the figure is narrow. A panel with no value at all says "no
+        values": on the lead that stimulates, a pair of the lower ring is recorded only while the contact that
+        isn't in it stimulates
+    The patients are the ones with a row among the depths drawn, and each panel's counts are out of all of them.
+    No value is combined: each stim contact and channel is its own panel, and every patient counts once in a mean.
+    A patient with no value leaves a gap (no row at that depth, or NaN: not measured, see the table's reason
+    column, or a measure the waveform doesn't have) and the mean is over the others, with the count written where
+    it isn't everyone. Where the count changes from one depth to the next, the mean's slope also carries the change
+    in who is counted (draw_patient_lines). The patients didn't all have the same depths recorded
+    A depth's number is the label in the block's name, and nothing more: it is not a count of stops (one patient's
+    first recorded depth can be depth 3, and another has a depth 0), the tables don't say where a depth is, and
+    depths are not matched across patients by anatomy
+    A patient's values at one depth and stim contact come from one block. Where the table has a block column, two
+    blocks there are refused, also when they hold different channels: a panel row would mix two takes. Without the
+    column only two rows for one channel can be seen
+    Raises ValueError, with no figure left open, for no rows, a column missing, more than one increment, recording
+        lead, branch or condition, a row with no patient, depth, stim contact or channel, a depth asked for twice
+        or that the table doesn't hold, an unknown sharey, a color matplotlib doesn't know, a patient with two
+        blocks at one depth and stim contact (two takes: the message names the blocks), or two rows for one
+        patient, depth, stim contact and channel (the message names the columns they differ in)
+    """
+    for column in (value, "study_id"):
+        if column not in data.columns:
+            raise ValueError(f"the table has no {column!r} column (it has: {', '.join(map(str, data.columns))})")
+    one, data, depths = _increment_setup(data, "increment_measure_grid",
+                                         ("increment", "lead", "branch", "condition"), depths)
+    if sharey not in ("row", "none"):
+        raise ValueError(f"sharey must be 'row' or 'none', not {sharey!r}")
+    _labels(data, "study_id")
+    if "block" in data.columns: #one take a patient, depth and stim contact, whatever channels each block holds
+        takes = data[["study_id", "depth", "stim_contact", "block"]].drop_duplicates()
+        twice = takes[takes.duplicated(["study_id", "depth", "stim_contact"], keep=False)]
+        if len(twice):
+            study, depth, stim = twice.iloc[0][["study_id", "depth", "stim_contact"]]
+            blocks = twice[(twice["study_id"] == study) & (twice["depth"] == depth)
+                           & (twice["stim_contact"] == stim)]["block"]
+            more = twice.drop_duplicates(["study_id", "depth", "stim_contact"]).shape[0] - 1
+            raise ValueError(f"{study} {depth} {_stim_name(stim)} has {len(blocks)} blocks "
+                             f"({', '.join(sorted(map(str, blocks)))})"
+                             + (f", and {more} more like it" if more else "")
+                             + ": a patient's values at a depth come from one take, so pick one")
+    data = data.assign(_pair=data["channel"].map(pair_name))
+    stims = sorted(pd.unique(data["stim_contact"]), key=lambda stim: _number_order(stim, "stim"))
+    pairs = sorted(pd.unique(data["_pair"]), key=_pair_order)
+    patients = sorted(set(_labels(data, "study_id")))
+    if colors is None:
+        colors = dict(zip(patients, CATEGORICAL)) if len(patients) <= len(CATEGORICAL) else {}
+    colors = _patient_colors(patients, colors)
+    ticks = {depth: str(depth) if _numbered(depth, "depth") is None else str(_numbered(depth, "depth"))
+             for depth in depths}
+    tables = {(stim, pair): _patient_table(data[(data["stim_contact"] == stim) & (data["_pair"] == pair)]
+                                           .drop(columns="_pair"), "depth", value, depths, "study_id", patients)
+              for stim in stims for pair in pairs}
+    what = value if ylabel is None else ylabel
+    fig = _new_figure(panel_size[0] * len(pairs) + 1.9, panel_size[1] * len(stims) + 1.1)
+    try:
+        with matplotlib.rc_context(STYLE):
+            axes = fig.subplots(len(stims), len(pairs), squeeze=False, sharex=True,
+                                sharey="row" if sharey == "row" else False)
+            for r, stim in enumerate(stims):
+                for k, pair in enumerate(pairs):
+                    ax, table = axes[r, k], tables[stim, pair]
+                    if table.notna().any(axis=None):
+                        _draw_patient_table(ax, table, ticks, colors, mean=True, ends=DEPTH_ENDS)
+                    else:
+                        ax.text(0.5, 0.5, "no values", transform=ax.transAxes, ha="center", va="center",
+                                color=MARK_COLOR)
+                        ax.set_xticks(np.arange(len(depths)), [ticks[depth] for depth in depths])
+                        ax.set_xlim(-DEPTH_ENDS, len(depths) - 1 + DEPTH_ENDS)
+                    if r == 0:
+                        ax.set_title(pair)
+                    if k == 0:
+                        ax.set_ylabel(f"stim {_stim_name(stim)}\n{what}")
+                    if sharey == "none":
+                        _room_for_counts([ax], [table])
+                if sharey == "row":
+                    _room_for_counts(axes[r], [tables[stim, pair] for pair in pairs])
+            fig.supxlabel("depth")
+            count = f"{len(patients)} patient{'' if len(patients) == 1 else 's'}"
+            words = _increment_words(one, _lead_of_patients(data, one["lead"]))
+            said = fig.suptitle(title if title is not None else
+                                f"increment {one['increment']} {value}, {words}. {count}")
+            _patient_legend(fig, patients, colors)
+            fig.draw_without_rendering()
+            _fit_title(fig, said)
     except Exception:
         plt.close(fig)
         raise

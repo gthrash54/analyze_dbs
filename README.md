@@ -190,15 +190,61 @@ data, x, y)` draws one such panel from any table with one row per patient and va
 - Nothing is combined. Each pair is its own panel, and two rows for one patient at one condition are refused
   (two tables stacked, or several pulses of a burst). Every patient counts once in a mean.
 - A missing value is a gap, never a zero. The mean is then over the patients that have a value, and the panel
-  says how many (`n = 7`). Where that count changes from one condition to the next, the mean's slope also carries
-  the change in who is counted, and can point the other way from the patients that have both. Read the patients'
-  lines there.
+  says how many: the number is under the point, in a row named `n`. Where that count changes from one condition to
+  the next, the mean's slope also carries the change in who is counted, and can point the other way from the
+  patients that have both. Read the patients' lines there.
 - A pair's measures are read 3 to 20 ms after the first pulse, where the second pulse's artifact sits for most
   gaps. A pair's value in this figure is not a response size.
 - A burst is one pulse of it, and every row needs its pulse number: where the leads take turns the number says
   whose pulse it is.
 - The leads are named by their targets only when every patient's agree. Otherwise they go by number.
 - `colors={"uh3015": "red"}` picks one patient out and leaves the others gray.
+
+Increment figures:
+
+```python
+from pathlib import Path
+
+from analyze_dbs import merge
+
+paths = sorted(Path("out/uh3021/stage1").glob("increment1_*.h5"))
+waves = merge.increment_waveforms(paths, conditions="single")
+fig = plots.increment_grid(waves[waves["lead"] == "lead1"])  # one patient, increment and recording lead
+
+m = pd.read_csv("out/_tables/increment/erna_mV.csv", low_memory=False)
+m = m[(m["condition"] == "single") & (m["branch"] == "deartifacted") & (m["increment"] == 1)]
+m = m[(m["lead"] == "lead1") & (m["target"] == "stn")]  # one recording lead, and here one target
+fig = plots.increment_measure_grid(m, "rms", ylabel="RMS (mV)")
+```
+
+`increment_grid` has a row per depth and a column per ERNA pair, with a line per stimulating contact.
+`increment_measure_grid` has a row per stimulating contact and a column per pair, with the depths along x, a line
+per patient and the mean of the patients on top.
+
+- A figure draws one increment, one recording lead, one branch and one condition, and `increment_grid` one
+  patient. A table that holds two is refused, and the message names what to pick from.
+- On the lead that stimulates, a pair of the lower ring is recorded only while the contact that is not in it
+  stimulates. Its column has one line, and in the measure grid its other panels say "no values".
+- A depth is often spread over two blocks that hold different stimulating contacts. Both are drawn. In
+  `increment_grid` the row says what a block's name adds to its depth: `depth 5 (v2)`, or `v2: contact 4` when
+  only that contact comes from `increment2_depth5_v2`.
+- Two blocks with the same contact at one depth are two takes of it. Both figures refuse them, and the message
+  names the blocks: pick one first. The measure grid can only see this when the table has its `block` column.
+- A depth's number is the label in the block's name and nothing more. It is not a count of stops, the tables do
+  not say where a depth is, and depths are not matched across patients by anatomy.
+- Time 0 is where preprocess_dbs lined the waveform up, at the artifact peak it found. In the de-artifacted branch
+  every condition is cut at its single's peak, so a condition that was lined up on another feature of the artifact
+  is not exactly at 0. preprocess_dbs warns of that in the block's file.
+- A pair's waveform (`paired_<gap>_1`) has one pulse in it, at time 0. In both branches preprocess_dbs takes the
+  single off the pair and moves the pair back by its gap, so the waveform is its estimate of what the second pulse
+  did. The gap in the name is not a time in the waveform.
+- A pair's panels share their y limits down the depths by default (`sharey="column"`). The limits are read 3 to 20
+  ms after the pulse, so a tail of the artifact that is still decaying at 3 ms can set them.
+- In the measure grid a stimulating contact's panels share their y axis. One patient with very large values
+  flattens every other line. To look without that patient, cut the table down first and say so in the `title`.
+- In the measure grid a small gray number under a point says how many patients have a value there, in a row that
+  starts with `n`. A depth with no number has every patient of the figure.
+- A title that is wider than its figure is broken into lines, so a figure of one pair still says what it shows.
 
 A figure function returns the figure and saves nothing. In a notebook the figure shows by itself at the end of its
 cell. Write `fig = plots.crosstalk_grid(...)`, since a bare call on a cell's last line shows it twice. In a script

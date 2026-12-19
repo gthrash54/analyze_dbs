@@ -38,6 +38,17 @@ Figures (2026-12-17):
   leads take turns) with a strip for what follows the last pulse. A 130 Hz burst is its pulses joined in the order
   given, time 0 at the last. Gray is the single of the voice that fired, alone. `crosstalk.BURST_PERIODS_MS` and
   `BURST_DELAYS_MS`, as preprocess_dbs has them. Every page now refuses a table with a second block anywhere in it
+- `plots.increment_grid(data, depths)`: one patient's increment waveforms depth by depth, a row per depth and a
+  column per ERNA pair, a line per stimulating contact (`plots.STIM_COLORS`). One increment, recording lead, branch
+  and condition to a figure. A pair's panels share their y limits down the depths by default. A depth spread over
+  two blocks with different stimulating contacts is one row, and the row says what a block's name adds to its depth
+  (`v2: contact 4`). Two blocks with the same contact at one depth are refused. A pair's waveform has one pulse in
+  it, its second, at time 0
+- `plots.increment_measure_grid(data, value, depths)`: one increment measure across patients, a row per
+  stimulating contact and a column per ERNA pair, the depths along x by their numbers. Nothing is combined. A
+  patient with two blocks at one depth and stimulating contact is refused
+- The count under a point of a patient panel is now a bare number in a row named once by an "n". It was "n = 7"
+  under every point, which ran into its neighbor at six or seven depths
 - `crosstalk.crosstalk_clocks(paths)`: where each waveform was lined up (the block file's peaks, which count from
   the start of the window the artifact is looked for in, so only differences mean anything). Each channel has its
   own clock, so a single of one voice laid over a waveform that starts with the other has to be moved by the
