@@ -90,3 +90,48 @@ contacts, branch or outputs). All the waveforms of one increment block together 
 does not fit in memory as one table. The functions read one block file at a time. A stimulation waveform starts
 before its pulse and holds what is left of the artifact, which can be far larger than the ERNA, so a plot needs its
 own time window and y limits.
+
+## Figures
+
+`analyze_dbs.plots` draws the waveform tables with matplotlib. matplotlib is an optional extra, and nothing else in
+the toolbox imports the module, so the cluster jobs run without it:
+
+```
+pip install -e ".[plots]"
+```
+
+```python
+from pathlib import Path
+from analyze_dbs import crosstalk, plots
+
+paths = sorted(Path("out").rglob("*crosstalk*.h5"))
+waves = crosstalk.crosstalk_waveforms(paths, conditions=["single_1", "single_2", "single_5"])
+fig = plots.crosstalk_grid(waves[waves["study_id"] == "uh3021"])  # one block of one patient
+fig.savefig("uh3021_singles.png", dpi=200)
+```
+
+`crosstalk_grid` has a row per recording lead and a column per condition, with the lead's ERNA pairs overlaid in each
+panel. A column's title says who fires, a pair's gap, a burst's pulse, and how many pulses were averaged.
+`draw_waveforms(ax, data, by=...)` draws one such panel on any axes: a line per channel, or per condition with
+`by="condition"`.
+
+- Limits. The y limits come from the measure window, 3 to 20 ms after a pulse, so an artifact's peak never sets
+  them and the artifact runs off the panel. A tail that is still decaying 3 ms after its pulse is inside the
+  window and can set them, as it can move the measures. By default a lead's panels share their limits, so sizes
+  compare along a row. `sharey="none"` gives each panel its own, and `ylim=` sets them by hand.
+  `plots.response_limit` is the number behind them.
+- Pairs. Both pulses stay in a pair's waveform. `crosstalk_grid` marks the second at its programmed gap and
+  leaves the samples from 1 ms before each pulse to 3 ms after it out of the y limits. `draw_waveforms` does
+  that only for the pulses it is told about: pass `pulses_ms=(0, crosstalk.pair_gap_ms(condition))` for a pair,
+  or the second artifact sets the limits.
+- Bursts. A burst waveform is one pulse's, with time 0 at that pulse. Pick one pulse first. Where the leads take
+  turns (`_3`, `_4`), the title says whose pulse it is.
+- One line is one trace. Rows of two patients, conditions or burst pulses under one line are refused, not joined
+  or averaged. Every column is read as a label of the trace, except the ones named `time...` or `value...`.
+- Names are checked. A condition that isn't one of the protocol's is refused, not given a title.
+- Nothing is changed for the figure: no baseline is subtracted, nothing is filtered, and the artifact stays in.
+
+A figure function returns the figure and saves nothing. In a notebook the figure shows by itself at the end of its
+cell. Write `fig = plots.crosstalk_grid(...)`, since a bare call on a cell's last line shows it twice. In a script
+that makes many figures, close each one after saving it (`matplotlib.pyplot.close(fig)`).
+

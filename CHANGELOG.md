@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+Figures (2026-12-17):
+- New module `analyze_dbs.plots`, with matplotlib as the optional `plots` extra (`pip install -e ".[plots]"`).
+  Nothing else imports it
+- `plots.draw_waveforms(ax, data, by=...)`: one panel of waveforms, a line per channel (or per value of another
+  column), with a zero line and a mark at every pulse. The whole trace is drawn and the limits cut it: a time window
+  of -2 to 25 ms, and y limits 10% over `plots.response_limit`, the largest size 3 to 20 ms after the pulse. That
+  keeps an artifact's peak out of the limits, not a tail still decaying at 3 ms. A pair needs its second pulse named
+  (`pulses_ms`). A line that would hold more than one trace (two patients, conditions or burst pulses, or a time
+  twice) is refused: every column is read as a label, whatever its type, except those named `time...` or `value...`
+- `plots.crosstalk_grid(data, conditions)`: one patient's crosstalk waveforms, a row per recording lead and a column
+  per condition, her ERNA pairs overlaid with one color per pair. A lead's panels share their y limits by default.
+  A pair's second pulse is marked at its programmed gap and left out of the y limits, from 1 ms before it to 3 ms
+  after it, and the time window grows by the gap. A burst column is one pulse, and where the leads take turns its
+  title says whose. A name that isn't a crosstalk condition is refused, and a refused figure isn't left open
+- `crosstalk.PAIR_GAPS_MS` and `crosstalk.pair_gap_ms`: the programmed gap of each ppN, as preprocess_dbs has it
+- The `crosstalk` module docstring said a pair's second pulse falls inside the 3-20 ms window for "every pair but
+  pp23". It is the other way round: pp23's gap is 15.38 ms, and the artifact's peak is inside the window from pp16
+  (3.85 ms) up. pp14 (2.88 ms) peaks just before 3 ms with most of the artifact inside, and pp1 to pp10 peak
+  earlier and can leave a tail
+
 Retakes (G6, 2026-12-15; Garrett: keep both, mark the retake):
 - Every stage 1 and stage 2 measure row has a retake column (`merge.retake_of`, any case: "v2", "v3", or "2" for
   increment2_depth1_2; blank for a first take; a stage 2 name like dbs1_2 isn't a retake)
