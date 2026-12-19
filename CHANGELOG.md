@@ -26,6 +26,17 @@ Figures (2026-12-17):
 - A burst's pulse number is checked wherever a figure reads it (`crosstalk_grid` too): every row of a burst needs
   one, a whole number from 1 to 10 (1 to 20 where the leads take turns). `crosstalk.BURST_PULSES`, as
   preprocess_dbs has it. `pair_gap_ms` no longer takes pp01 for pp1
+- `plots.crosstalk_singles_page(data)` and `plots.crosstalk_pairs_page(data, pair, clocks)`: one patient's
+  crosstalk waveforms in the look Garrett approved on 2026-12-17 (his crosstalk atlas notebook). One channel at a
+  time, columns for who fired, rows for the lead that recorded, each trace hidden from 1 ms before a pulse to 2.5
+  ms after it. Pairs are stacked by gap under the single, with the second voice's single behind in gray, moved to
+  the second pulse. Nothing is subtracted. A stacked trace is cut only where it is more than two rows from its own
+  zero line, and the page says how many were. `plots.draw_stack`, `plots.hide_pulses` and `plots.typical_size`
+  are the pieces
+- `crosstalk.crosstalk_clocks(paths)`: where each waveform was lined up (the block file's peaks, which count from
+  the start of the window the artifact is looked for in, so only differences mean anything). Each channel has its
+  own clock, so a single of one voice laid over a waveform that starts with the other has to be moved by the
+  difference: on the 8 standard blocks up to 5 samples (0.2 ms) on her ERNA pairs, 6 on another bipolar channel
 - `crosstalk.PAIR_GAPS_MS` and `crosstalk.pair_gap_ms`: the programmed gap of each ppN, as preprocess_dbs has it
 - The `crosstalk` module docstring said a pair's second pulse falls inside the 3-20 ms window for "every pair but
   pp23". It is the other way round: pp23's gap is 15.38 ms, and the artifact's peak is inside the window from pp16

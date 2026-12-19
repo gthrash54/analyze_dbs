@@ -67,6 +67,7 @@ LABELS = ["study_id", "block", "condition", "pulse", "channel", "lead", "target"
 SKIPPED_COLUMNS = ["path", "study_id", "block", "reason"]
 BASELINE_COLUMNS = ["study_id", "block", "lead", "channel", "single", "zero", "ruler"]
 COASTLINE_NOISE_MS = 7.0
+CLOCK_COLUMNS = ["study_id", "block", "condition", "pulse", "channel", "lead", "clock_sample", "fs"]
 #ppN: the programmed gap between a pair's two pulses, in ms (preprocess_dbs.crosstalk.PAIR_GAPS_MS: a test holds the
 #two equal). The pulse times logged in the 8 standard blocks put the gaps within 0.03 ms of these (preprocess_dbs).
 #That is the stimulation log, not where the second artifact peaks in an averaged waveform
@@ -115,7 +116,12 @@ def _rows(block: dict, output: str, every_channel: bool = False) -> list:
         for name, c in b["conditions"].items():
             condition, pulse = split_condition(name)
             variant = int(condition.split("_")[1])
-            for channel, signal in zip(c["channels"], c["data"]):
+            #the sample each channel was lined up on. Without one peak per channel nothing says whose is whose, so
+            #no channel has a clock, and every waveform is still a row
+            peaks = c.get("peaks")
+            if peaks is None or len(peaks) != len(c["channels"]):
+                peaks = np.full(len(c["channels"]), np.nan)
+            for channel, signal, peak in zip(c["channels"], c["data"], peaks):
                 if (not every_channel and channel not in wanted) or not np.isfinite(signal).any():
                     continue
                 lead = channel.split("_")[0]
@@ -124,7 +130,7 @@ def _rows(block: dict, output: str, every_channel: bool = False) -> list:
                              "condition": condition, "pulse": pulse, "channel": channel, "lead": lead,
                              "target": targets.get(lead, ""), "voices": VOICES[variant],
                              "lead_fires": lead in LEADS_FIRING[variant], "nave": c["nave"], "fs": c["fs"],
-                             "_signal": signal, "_times_ms": times_ms})
+                             "_signal": signal, "_times_ms": times_ms, "_peak": float(peak)})
     return rows
 
 
@@ -264,6 +270,39 @@ def crosstalk_waveforms(paths, output: str = "dbs_bipolar", conditions=None, cha
             parts.append(pd.DataFrame({**{k: [r[k]] * n for k in LABELS}, "time_ms": r["_times_ms"],
                                        "value_mV": r["_signal"] * 1000}))
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=LABELS + ["time_ms", "value_mV"])
+
+
+def crosstalk_clocks(paths, output: str = "dbs_bipolar", conditions=None, channels=None) -> pd.DataFrame:
+    """
+    The sample each crosstalk waveform was lined up on, one row per waveform: what is needed to lay two waveforms of
+    one channel over each other when they start with different voices
+    Input: as crosstalk_waveforms
+    Returns: study_id, block, condition, pulse, channel, lead, clock_sample, fs. clock_sample is where the
+        waveform's time 0 was put: the block file's peaks value for that waveform and channel, rounded to a whole
+        sample as the trim was. It counts from the start of the window preprocess_dbs looks for the artifact in (one
+        sample before the stimulation event), not from the start of the epoch, so only the difference between two
+        clock_samples of one channel means anything. NaN when the block holds no peak for the channel
+    Each channel has its own clock. preprocess_dbs puts a waveform's time 0 on that channel's artifact peak in the
+    single of the voice that fires first (its trim_reference, and for an even pulse of a burst that takes turns the
+    other voice's single). So in one channel, waveforms that start with the same voice share a clock, and ones that
+    start with different voices can sit a few samples apart: on the 8 standard blocks up to 5 samples (0.2 ms) on
+    her ERNA pairs and 6 on another bipolar channel.
+    A waveform X drawn over a waveform Y of the same channel belongs at
+        its own time + (clock_sample of X - clock_sample of Y) / fs * 1000 ms
+    and a second pulse fired gap ms after Y's first lands on Y's clock at gap plus that shift, with X the second
+    voice's single
+    Raises ValueError for a block given twice, as crosstalk_measures
+    """
+    rows = []
+    for _, block, _ in _readable(paths, []):
+        for r in _rows(block, output, every_channel=channels is not None):
+            if conditions is not None and r["condition"] not in conditions:
+                continue
+            if channels not in (None, "all") and r["channel"] not in channels:
+                continue
+            rows.append({**{k: r[k] for k in CLOCK_COLUMNS[:6]}, "clock_sample": float(np.round(r["_peak"])),
+                         "fs": r["fs"]})
+    return pd.DataFrame(rows, columns=CLOCK_COLUMNS)
 
 
 def write_tables(paths, out_dir, output: str = "dbs_bipolar", baseline=None) -> dict:

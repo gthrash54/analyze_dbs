@@ -1024,3 +1024,442 @@ def test_crosstalk_measure_grid_more_refusals_and_room_for_ticks(monkeypatch):
     boxes = [tick.get_window_extent() for tick in panel(fig, 1, 0, 4).get_xticklabels()]
     assert [tick.get_text() for tick in panel(fig, 1, 0, 4).get_xticklabels()][2] == "pp17_3\n4.81 ms\nSTN, then GPi"
     assert all(boxes[k].x1 < boxes[k + 1].x0 for k in range(len(boxes) - 1)) #no tick label runs into the next
+
+
+#the stacked crosstalk pages: one channel at a time, hidden around the pulses, pairs stacked by gap
+
+STEP_MS = 1000 / FS #0.04096 ms: one sample
+
+
+def hidden_patches(ax):
+    #the pale bands of a panel as (from, to) in ms
+    return [(patch.get_x(), patch.get_x() + patch.get_width()) for patch in ax.patches if patch.get_gid() == "hidden"]
+
+
+def test_hide_pulses_hides_from_before_to_after_each_pulse_both_ends_in():
+    t = np.array([-2, -1, -0.5, 0, 2.5, 2.6, 5, 6.5, 7, 9.5, 9.6])
+    v = np.arange(11)
+    #pulses at 0 and 7, hidden from 1 ms before to 2.5 ms after: -1 to 2.5 and 6 to 9.5
+    hidden = plots.hide_pulses(t, v, (0.0, 7.0))
+    np.testing.assert_array_equal(hidden, [0, np.nan, np.nan, np.nan, np.nan, 5, 6, np.nan, np.nan, np.nan, 10])
+    assert list(v) == list(range(11)) #the values given are left as they were
+    np.testing.assert_array_equal(plots.hide_pulses(t, v, (0.0,), hide_ms=(-0.5, 0.0)),
+                                  [0, 1, np.nan, np.nan, 4, 5, 6, 7, 8, 9, 10])
+    np.testing.assert_array_equal(plots.hide_pulses(t, v, ()), np.arange(11.0))
+    assert plots.HIDE_MS == (-1.0, 2.5)
+
+
+def test_typical_size_is_a_high_percentile_inside_the_window():
+    lines = [(np.array([0, 1, 2, 3, 4.0]), np.array([1, -2, 3, np.nan, 100.0])),
+             (np.array([1, 2.0]), np.array([-4, 5.0]))]
+    #inside 0 to 3 ms the sizes are 1, 2, 3 (a hidden sample doesn't count) and 4, 5. The 100 is outside
+    assert plots.typical_size(lines, (0, 3), percent=100) == 5
+    assert plots.typical_size(lines, (0, 3), percent=50) == 3
+    assert plots.typical_size(lines, (0, 3), percent=75) == 4
+    assert plots.typical_size(lines, (0, 4), percent=100) == 100
+    assert np.isnan(plots.typical_size([], (0, 3)))
+    assert np.isnan(plots.typical_size([(np.array([1.0]), np.array([np.nan]))], (0, 3)))
+    assert np.isnan(plots.typical_size(lines, (10, 20)))
+
+
+def test_round_size():
+    for size, rounded in [(0.1, 0.1), (0.26, 0.2), (0.5, 0.5), (0.0099, 0.005), (3, 2), (0.1 - 1e-17, 0.1),
+                          (0.22 / 2.2, 0.1), (7e-4, 5e-4), (12.0, 10.0)]:
+        assert plots._round_size(size) == pytest.approx(rounded, rel=1e-12)
+
+
+def row_bands(ax):
+    #the pale bands of single rows as (from ms, bottom, to ms, top)
+    return [tuple(band.get_paths()[0].get_extents().extents) for band in ax.collections
+            if band.get_gid() == "hidden row"]
+
+
+def test_draw_stack_puts_each_row_a_step_under_the_one_above():
+    t = np.array([0.0, 1, 2, 3])
+    rows = [{"label": "single", "lines": [(t, np.array([0.1, -0.2, 0.9, np.nan]))]},
+            {"label": 0.25, "lines": [(t, np.array([0.4, -0.8, 0.81, 0.0]))],
+             "behind": [(np.array([1.0, 2]), np.array([0.2, 0.3]))], "marks": [0.25]}]
+    ax = new_axes()
+    drawn = plots.draw_stack(ax, rows, 0.4, xlim=(-2, 40), pulses_ms=(0.0, 10.0))
+    assert [len(row["lines"]) for row in drawn] == [1, 1] and [len(row["behind"]) for row in drawn] == [0, 1]
+    #row 0 sits on 0. It may run into the next row (0.5 would), and is cut only where it is more than two steps
+    #(0.8) from its own zero: 0.9
+    np.testing.assert_allclose(drawn[0]["lines"][0].get_ydata(), [0.1, -0.2, np.nan, np.nan])
+    #row 1 sits on -0.4. Exactly two steps away (-0.8) is kept, 0.81 is cut
+    np.testing.assert_allclose(drawn[1]["lines"][0].get_ydata(), [0.0, -1.2, np.nan, -0.4], atol=1e-15)
+    np.testing.assert_allclose(drawn[1]["behind"][0].get_ydata(), [-0.2, -0.1])
+    assert list(drawn[1]["behind"][0].get_xdata()) == [1, 2]
+    assert [row["cut"] for row in drawn] == [1, 1] #one blue trace cut in each row
+    #the mark is a short tick across row 1's zero line: 0.38 of a step either side. Its hidden span is a pale band
+    #one row high, from 1 ms before it to 2.5 ms after
+    mark = drawn[1]["marks"][0]
+    assert list(mark.get_xdata()) == [0.25, 0.25]
+    np.testing.assert_allclose(mark.get_ydata(), [-0.4 - 0.152, -0.4 + 0.152])
+    assert row_bands(ax) == [pytest.approx((-0.75, -0.6, 2.75, -0.2))] and len(drawn[1]["bands"]) == 1
+    #the data line is over the gray one, in the page's two colors
+    assert drawn[1]["lines"][0].get_color() == plots.DATA_COLOR
+    assert drawn[1]["behind"][0].get_color() == plots.BEHIND_COLOR
+    assert drawn[1]["lines"][0].get_zorder() > drawn[1]["behind"][0].get_zorder()
+    #the y axis names the rows and has no scale. Room for 1.5 steps under the last row, 1.3 over the first
+    assert list(ax.get_yticks()) == [0, -0.4]
+    assert [tick.get_text() for tick in ax.get_yticklabels()] == ["single", "0.25"]
+    assert ax.get_ylim() == pytest.approx((-0.4 - 0.6, 0.52)) and ax.get_xlim() == (-2, 40)
+    assert [line.get_ydata()[0] for line in marks(ax, "zero")] == [0, -0.4]
+    #a pale band down the panel for each pulse every row shares
+    assert hidden_patches(ax) == pytest.approx([(-1.0, 2.5), (9.0, 12.5)])
+    #a cut outside the time window isn't counted: nobody sees it. A gray trace's isn't either
+    late = [{"label": "a", "lines": [(np.array([1.0, 50]), np.array([0.1, 9.0]))],
+             "behind": [(np.array([1.0, 2]), np.array([9.0, 0.1]))]}]
+    assert plots.draw_stack(new_axes(), late, 0.4, xlim=(-2, 40))[0]["cut"] == 0
+    for wrong in (0, -1.0, np.nan, np.inf, None, "0.4", True):
+        with pytest.raises(ValueError, match="step"):
+            plots.draw_stack(new_axes(), rows, wrong, xlim=(-2, 40))
+    with pytest.raises(ValueError, match="no rows"):
+        plots.draw_stack(new_axes(), [], 0.4, xlim=(-2, 40))
+
+
+def hidden_wave(table, condition, lead, pair=(6, 5), pulses=(0.0,)):
+    #(times, values with the samples from 1 ms before each pulse to 2.5 ms after it hidden) of one made-up waveform
+    rows = table[(table["condition"] == condition) & (table["channel"] == f"{lead}_c{pair[0]}-{lead}_c{pair[1]}")]
+    t, v = rows["time_ms"].to_numpy(), rows["value_mV"].to_numpy().copy()
+    for p in pulses:
+        v[(t >= p - 1) & (t <= p + 2.5)] = np.nan
+    return t, v
+
+
+def test_crosstalk_singles_page_is_channel_by_who_fires():
+    table = singles_table()
+    fig = plots.crosstalk_singles_page(table)
+    assert len(fig.axes) == 24 #8 channels (4 pairs on 2 leads) by 3 singles
+    rows = [(lead, pair) for lead in ("lead1", "lead2") for pair in PAIRS]
+    for r, (lead, pair) in enumerate(rows):
+        for k, single in enumerate(("single_1", "single_2", "single_5")):
+            ax = panel(fig, r, k)
+            line, = traces(ax)
+            t, v = hidden_wave(table, single, lead, pair)
+            np.testing.assert_array_equal(line.get_xdata(), t)
+            np.testing.assert_array_equal(line.get_ydata(), v) #the wave itself, a gap from -1 to 2.5 ms
+            assert hidden_patches(ax) == pytest.approx([(-1.0, 2.5)]) and ax.get_xlim() == (-2, 30)
+            #a row shares its limits: a quarter over its largest response, which is single_5's (twice single_1's)
+            largest = 0.10 * SIZES[lead] * PAIR_SIZES[pair] * 2.0
+            assert ax.get_ylim() == pytest.approx((-1.25 * largest, 1.25 * largest))
+            said = [text.get_text() for text in ax.texts if text.get_gid() == "stimulated"]
+            assert said == (["this lead is stimulated"] if lead in FIRING[int(single[-1])] else [])
+    assert [panel(fig, 0, k).get_title() for k in range(3)] == ["STN fires", "GPi fires", "both fire"]
+    assert panel(fig, 0, 0).get_ylabel() == "STN lead\n6-5 (mV)"
+    assert panel(fig, 3, 0).get_ylabel() == "STN lead\n8-567 (mV)"
+    assert panel(fig, 4, 0).get_ylabel() == "GPi lead\n6-5 (mV)"
+    assert [panel(fig, 7, k).get_xlabel() for k in range(3)] == ["time after the pulse (ms)"] * 3
+    assert panel(fig, 0, 0).get_xlabel() == ""
+    assert fig.get_suptitle() == "s1 crosstalk: single pulses"
+    small_print, = [text.get_text() for text in fig.texts if text.get_gid() == "small print"]
+    assert small_print.startswith("s1. Average of 15 runs, not de-artifacted. Pale bands: each trace is hidden "
+                                  "from 1 ms before a pulse to 2.5 ms after it.")
+    assert fig.get_figwidth() == 13 and fig.get_figheight() == pytest.approx(8 * 1.8)
+
+
+def test_crosstalk_singles_page_picks_names_and_gaps():
+    table = singles_table()
+    fig = plots.crosstalk_singles_page(table, ["c8-c567"], xlim=(-2, 20), title="mine")
+    assert len(fig.axes) == 6 and fig.get_suptitle() == "mine" and fig.axes[0].get_xlim() == (-2, 20)
+    assert panel(fig, 1, 0).get_ylabel() == "GPi lead\n8-567 (mV)"
+    #a single one channel doesn't have: its panel says so, and the row's limits come from the other two
+    gone = (table["condition"] == "single_5") & (table["channel"] == "lead1_c6-lead1_c5")
+    fig = plots.crosstalk_singles_page(table[~gone], ["c6-c5"])
+    assert not traces(panel(fig, 0, 2)) and "no waveform" in [text.get_text() for text in panel(fig, 0, 2).texts]
+    assert panel(fig, 0, 0).get_ylim() == pytest.approx((-0.125, 0.125)) #single_1's 0.10 is now the largest
+    #other conditions in the table are passed over, and with no targets the leads go by number
+    more = pd.concat([table, wave("pp17_3", second_ms=4.81)], ignore_index=True).drop(columns="target")
+    fig = plots.crosstalk_singles_page(more)
+    assert len(fig.axes) == 24
+    assert [panel(fig, 0, k).get_title() for k in range(3)] == ["lead 1 fires", "lead 2 fires", "both fire"]
+    assert panel(fig, 4, 0).get_ylabel() == "lead 2\n6-5 (mV)"
+    #a hidden span of another length
+    fig = plots.crosstalk_singles_page(table, ["c6-c5"], hide_ms=(-0.5, 4.0))
+    assert hidden_patches(fig.axes[0]) == pytest.approx([(-0.5, 4.0)])
+    t = traces(fig.axes[0])[0].get_xdata()
+    np.testing.assert_array_equal(np.isnan(traces(fig.axes[0])[0].get_ydata()), (t >= -0.5) & (t <= 4.0))
+    #a channel that only a pair or a burst has is passed over with its condition: it is no row of the page. The
+    #small print counts the runs of what is drawn, not of a burst pulse elsewhere in the table
+    extra = pd.concat([table, wave("pp17_3", "lead1", (9, 1), second_ms=4.81),
+                       wave("burstlf_1", pulse=3).assign(nave=1)], ignore_index=True)
+    fig = plots.crosstalk_singles_page(extra)
+    assert len(fig.axes) == 24
+    assert next(text.get_text() for text in fig.texts if text.get_gid() == "small print").startswith(
+        "s1. Average of 15 runs, not de-artifacted.")
+    #a pair on one lead only is a row on that lead only
+    fig = plots.crosstalk_singles_page(table[(table["lead"] == "lead1") | ~table["channel"].str.endswith("c6-lead2_c5")])
+    assert len(fig.axes) == 21 and panel(fig, 4, 0).get_ylabel() == "GPi lead\n7-6 (mV)"
+
+
+def test_crosstalk_singles_page_row_with_no_response_still_shares_its_limits():
+    #nothing 3 to 20 ms after the pulse (flat there): the row takes the largest size it shows, here the 0.5 from 40
+    #to 41 ms of a longer window, a quarter over it. Flat everywhere it shows: -1 to 1
+    table = singles_table()
+    flat = table.copy()
+    flat.loc[(flat["time_ms"] >= 3) & (flat["time_ms"] <= 20), "value_mV"] = 0.0
+    fig = plots.crosstalk_singles_page(flat, ["c6-c5"], xlim=(-2, 45))
+    assert [ax.get_ylim() for ax in fig.axes] == [pytest.approx((-0.625, 0.625))] * 6
+    fig = plots.crosstalk_singles_page(flat, ["c6-c5"])
+    assert [ax.get_ylim() for ax in fig.axes] == [(-1.0, 1.0)] * 6
+
+
+def test_crosstalk_singles_page_refuses():
+    table = singles_table()
+    for wrong, said in [(pd.concat([table, singles_table("s2")]), "one block"), (table.iloc[:0], "no rows"),
+                        (table.drop(columns="lead"), "lead"), (pd.concat([table, table]), "more than once"),
+                        (table[table["condition"] == "nothing"], "no rows"),
+                        (wave("pp17_3", second_ms=4.81), "single_1")]:
+        with pytest.raises(ValueError, match=said):
+            plots.crosstalk_singles_page(wrong)
+    with pytest.raises(ValueError, match="c1-c2"):
+        plots.crosstalk_singles_page(table, ["c1-c2"])
+    assert plt.get_fignums() == []
+
+
+#the made-up pairs: one channel on both leads, the three singles and the five variants of each gap. Every single and
+#every variant has a size of its own, so a waveform drawn in another's place is seen
+PAIR_SINGLE_SIZES = {"single_1": 1.0, "single_2": 0.5, "single_5": 0.75}
+VARIANT_SIZES = {1: 1.0, 2: 0.9, 3: 0.8, 4: 0.7, 5: 0.6}
+#the sample each made-up channel was lined up on, per first voice: voice B's clock is 5 samples later than A's on
+#lead 1 and 4 earlier on lead 2
+CLOCKS = {"single_1": {"lead1": 100, "lead2": 100}, "single_2": {"lead1": 105, "lead2": 96},
+          "single_5": {"lead1": 100, "lead2": 100}}
+FIRST_SINGLE = {1: "single_1", 2: "single_2", 3: "single_1", 4: "single_2", 5: "single_5"}
+SECOND_SINGLE = {1: "single_1", 2: "single_2", 3: "single_2", 4: "single_1", 5: "single_5"}
+#where the second pulse lands, in samples after the gap: (the second voice's clock - the pair's). 5 later on lead 1
+#when B follows A, 5 earlier when A follows B. 4 the other way on lead 2. 0 when one voice fires twice
+MOVED = {("lead1", 3): 5, ("lead1", 4): -5, ("lead2", 3): -4, ("lead2", 4): 4}
+
+
+def pairs_table(gaps=(1, 17)):
+    parts = [wave(single, lead, (6, 5), SIZES[lead] * size) for single, size in PAIR_SINGLE_SIZES.items()
+             for lead in SIZES]
+    for n in gaps:
+        parts += [wave(f"pp{n}_{v}", lead, (6, 5), SIZES[lead] * VARIANT_SIZES[v],
+                       second_ms=crosstalk.PAIR_GAPS_MS[n]) for v in range(1, 6) for lead in SIZES]
+    return pd.concat(parts, ignore_index=True)
+
+
+def clocks_table(table):
+    #crosstalk_clocks' table for a made-up waveform table: a waveform's clock is its first voice's single's
+    rows = table[["study_id", "block", "condition", "pulse", "channel", "lead"]].drop_duplicates()
+    first = rows["condition"].map(lambda c: FIRST_SINGLE[int(c.split("_")[1])])
+    samples = [float(CLOCKS[single][lead]) for single, lead in zip(first, rows["lead"])]
+    return rows.assign(clock_sample=samples, fs=FS).reset_index(drop=True)
+
+
+def expected_step(table, lead, gaps=(1, 17), xlim=(-2, 40), spread=2.2):
+    #the step of a lead, by a second route: spread times the 98th percentile of |value| over what its five panels
+    #show in blue inside the window: the first voice's single on top of each (so single_1 and single_2 count twice
+    #and single_5 once) and every pair, hidden around their pulses
+    shown = []
+    for variant in range(1, 6):
+        t, v = hidden_wave(table, FIRST_SINGLE[variant], lead)
+        shown.append(v[(t >= xlim[0]) & (t <= xlim[1])])
+        for n in gaps:
+            lands = crosstalk.PAIR_GAPS_MS[n] + MOVED.get((lead, variant), 0) * STEP_MS
+            t, v = hidden_wave(table, f"pp{n}_{variant}", lead, pulses=(0.0, lands))
+            shown.append(v[(t >= xlim[0]) & (t <= xlim[1])])
+    values = np.abs(np.concatenate(shown))
+    return spread * float(np.percentile(values[np.isfinite(values)], 98))
+
+
+def test_crosstalk_pairs_page_stacks_the_gaps_under_the_single():
+    table = pairs_table()
+    fig = plots.crosstalk_pairs_page(table, "c6-c5", clocks_table(table))
+    assert len(fig.axes) == 10 #2 recording leads by 5 variants
+    for r, lead in enumerate(("lead1", "lead2")):
+        step = expected_step(table, lead)
+        assert 0.05 * SIZES[lead] < step < 0.25 * SIZES[lead] #a couple of typical sizes, never the artifact's
+        for k, variant in enumerate((1, 2, 3, 4, 5)):
+            ax = panel(fig, r, k, 5)
+            #three rows in every panel, named in the first column only (matplotlib lists the labels that show)
+            names = [tick.get_text() for tick in ax.get_yticklabels()]
+            assert names == (["single", "0.25", "4.81"] if k == 0 else [])
+            np.testing.assert_allclose(ax.get_yticks(), [0, -step, -2 * step])
+            assert ax.get_ylim() == pytest.approx((-2 * step - 1.5 * step, 1.3 * step))
+            assert ax.get_xlim() == (-2, 40) and hidden_patches(ax) == pytest.approx([(-1.0, 2.5)])
+            blue, gray, ticks = traces(ax), marks(ax, "behind"), marks(ax, "pulse")
+            assert len(blue) == 3 and len(gray) == 2 and len(ticks) == 2 and len(row_bands(ax)) == 2
+            #the top row: the single of the voice that fires first, hidden around its pulse
+            t, v = hidden_wave(table, FIRST_SINGLE[variant], lead)
+            v[np.abs(v) > 2 * step] = np.nan #cut past two rows: the 0.5 at 40 ms, which the window doesn't show
+            np.testing.assert_array_equal(blue[0].get_xdata(), t)
+            np.testing.assert_allclose(blue[0].get_ydata(), v, atol=1e-15)
+            for row, n in enumerate((1, 17), start=1):
+                lands = crosstalk.PAIR_GAPS_MS[n] + MOVED.get((lead, variant), 0) * STEP_MS
+                assert list(ticks[row - 1].get_xdata()) == pytest.approx([lands, lands])
+                #the second pulse's hidden span is a pale band over its own row: half a step either side of its zero
+                assert row_bands(ax)[row - 1] == pytest.approx(
+                    (lands - 1.0, -row * step - 0.5 * step, lands + 2.5, -row * step + 0.5 * step))
+                #blue: the pair of this variant and gap, hidden around both its pulses, on its row's zero line
+                t, v = hidden_wave(table, f"pp{n}_{variant}", lead, pulses=(0.0, lands))
+                v[np.abs(v) > 2 * step] = np.nan
+                np.testing.assert_array_equal(blue[row].get_xdata(), t)
+                np.testing.assert_allclose(blue[row].get_ydata(), v - row * step, atol=1e-15)
+                #gray: the second voice's single from 2.5 ms after its own pulse, moved to the second pulse
+                rows = table[(table["condition"] == SECOND_SINGLE[variant]) & (table["lead"] == lead)]
+                ts, vs = rows["time_ms"].to_numpy(), rows["value_mV"].to_numpy().copy()
+                vs[np.abs(vs) > 2 * step] = np.nan
+                np.testing.assert_allclose(gray[row - 1].get_xdata(), ts[ts > 2.5] + lands, atol=1e-12)
+                np.testing.assert_allclose(gray[row - 1].get_ydata(), vs[ts > 2.5] - row * step, atol=1e-15)
+        #the last panel of a lead's row carries the scale bar: a round size, about the typical size
+        bar, = [text.get_text() for text in panel(fig, r, 4, 5).texts if text.get_gid() == "scale"]
+        assert bar == ("0.05 mV" if lead == "lead1" else "0.005 mV")
+        line, = marks(panel(fig, r, 4, 5), "scale")
+        np.testing.assert_allclose(line.get_ydata(), [0.7 * step, 0.7 * step + 0.05 * SIZES[lead]])
+    assert [panel(fig, 0, k, 5).get_title() for k in range(5)] == [
+        "STN, then STN", "GPi, then GPi", "STN, then GPi", "GPi, then STN", "both, then both"]
+    assert panel(fig, 0, 0, 5).get_ylabel() == "recorded on the STN lead\ngap between the two pulses (ms)"
+    assert panel(fig, 1, 0, 5).get_ylabel() == "recorded on the GPi lead\ngap between the two pulses (ms)"
+    assert [panel(fig, 1, k, 5).get_xlabel() for k in range(5)] == ["time after the first pulse (ms)"] * 5
+    assert fig.get_suptitle() == "s1 crosstalk: pairs, channel 6-5"
+    assert [text.get_text() for text in fig.legends[0].get_texts()] == [
+        "the pair", "the second pulse's single, alone, moved to the second pulse"]
+    small_print, = [text.get_text() for text in fig.texts if text.get_gid() == "small print"]
+    assert small_print.split("\n") == [
+        ("s1. Average of 15 runs, not de-artifacted. Pale bands: each trace is hidden from 1 ms before a pulse to "
+         "2.5 ms after it. Each average has its own baseline, so compare shape and timing, not height."),
+        "After the second pulse, blue still carries the tail of the first pulse's response."] #nothing shown was cut
+
+
+def test_crosstalk_pairs_page_step_counts_the_singles_on_top():
+    #worked by hand. Every single is 0.3 from 5 to 25 ms and every pair 0.1, nothing else outside the hidden spans.
+    #A lead's five panels show 5 singles and 10 pairs in blue, about 940 samples each, and the singles' 0.3 is some
+    #2,400 of those 14,000: far more than the top 2%. So the typical size is 0.3 and the step 2.2 x 0.3. From the
+    #pairs alone it would be 0.1
+    table = pairs_table()
+    inside = (table["time_ms"] >= 5) & (table["time_ms"] <= 25)
+    hidden = (table["time_ms"] > 3) & ~inside #keep the artifacts, drop the response and the late bump
+    table.loc[hidden, "value_mV"] = 0.0
+    table.loc[inside, "value_mV"] = np.where(table.loc[inside, "condition"].str.startswith("single"), 0.3, 0.1)
+    for n in (1, 17): #the second pulse of a pair is still there, and is hidden on the page
+        at = crosstalk.PAIR_GAPS_MS[n]
+        table.loc[table["condition"].str.startswith(f"pp{n}_") & ((table["time_ms"] - at).abs() < 0.3), "value_mV"] = 100.0
+    fig = plots.crosstalk_pairs_page(table, "c6-c5", clocks_table(table))
+    for ax in fig.axes:
+        np.testing.assert_allclose(ax.get_yticks(), [0, -0.66, -1.32])
+    #the spread is the caller's: one typical size between rows. The 0.2 mV scale bar would then end over the room
+    #a stack leaves (0.7 + 0.2 / 0.3 steps against 1.3), so that panel's top limit is raised to hold it
+    fig = plots.crosstalk_pairs_page(table, "c6-c5", clocks_table(table), spread=1)
+    for r in range(2):
+        np.testing.assert_allclose(panel(fig, r, 0, 5).get_yticks(), [0, -0.3, -0.6])
+        assert panel(fig, r, 0, 5).get_ylim() == pytest.approx((-0.6 - 0.45, 0.39))
+        last = panel(fig, r, 4, 5)
+        line, = marks(last, "scale")
+        np.testing.assert_allclose(line.get_ydata(), [0.21, 0.41])
+        assert last.get_ylim() == pytest.approx((-0.6 - 0.45, 0.24 + 0.2))
+    for wrong in (0, -2.2, np.nan, None, "2"):
+        with pytest.raises(ValueError, match="spread"):
+            plots.crosstalk_pairs_page(table, "c6-c5", clocks_table(table), spread=wrong)
+
+
+def test_crosstalk_pairs_page_says_when_a_trace_is_cut():
+    table = pairs_table()
+    clocks = clocks_table(table)
+    #a swing far past two rows, 20 to 20.2 ms into one pair on lead 1: the trace is cut there and the page says so
+    spike = (table["time_ms"] >= 20) & (table["time_ms"] <= 20.2) & (table["lead"] == "lead1")
+    one = table.copy()
+    one.loc[spike & (one["condition"] == "pp17_3"), "value_mV"] = 5.0
+    fig = plots.crosstalk_pairs_page(one, "c6-c5", clocks)
+    small_print, = [text.get_text() for text in fig.texts if text.get_gid() == "small print"]
+    assert small_print.split("\n")[1] == ("After the second pulse, blue still carries the tail of the first pulse's "
+                                          "response. 1 blue trace is cut where it reaches more than 2 rows from its "
+                                          "own zero line.")
+    t, v = traces(panel(fig, 0, 2, 5))[2].get_xdata(), traces(panel(fig, 0, 2, 5))[2].get_ydata()
+    assert np.isnan(v[(t >= 20) & (t <= 20.2)]).all() and np.isfinite(v[(t > 20.2) & (t < 21)]).all()
+    two = one.copy()
+    two.loc[spike & (two["condition"] == "pp1_5"), "value_mV"] = -5.0
+    fig = plots.crosstalk_pairs_page(two, "c6-c5", clocks)
+    small_print, = [text.get_text() for text in fig.texts if text.get_gid() == "small print"]
+    assert small_print.endswith("2 blue traces are cut where they reach more than 2 rows from their own zero line.")
+
+
+def test_crosstalk_pairs_page_what_is_missing_and_what_is_refused():
+    table = pairs_table()
+    clocks = clocks_table(table)
+    before = plt.get_fignums()
+    #a pair the block doesn't have keeps its row, empty. A second voice with no single has no gray
+    gone = ((table["condition"] == "pp17_3") & (table["lead"] == "lead2")) | (table["condition"] == "single_5")
+    fig = plots.crosstalk_pairs_page(table[~gone], "c6-c5", clocks, title="mine")
+    ax = panel(fig, 1, 2, 5)
+    assert [tick.get_text() for tick in panel(fig, 1, 0, 5).get_yticklabels()] == ["single", "0.25", "4.81"]
+    assert len(ax.get_yticks()) == 3 #the row of the pair that is missing is still there
+    assert len(traces(ax)) == 2 and len(marks(ax, "pulse")) == 1 and len(marks(ax, "behind")) == 1
+    both = panel(fig, 0, 4, 5) #both leads fire: no single_5, so no top trace and nothing behind
+    assert len(traces(both)) == 2 and not marks(both, "behind") and len(marks(both, "pulse")) == 2
+    assert fig.get_suptitle() == "mine"
+    #when one voice fires twice nothing has to be moved, so a table of those needs no clock at all
+    same_voice = table[table["condition"].str.endswith(("_1", "_2", "_5"))]
+    fig = plots.crosstalk_pairs_page(same_voice, "c6-c5", clocks.iloc[:0])
+    assert list(marks(panel(fig, 0, 0, 5), "pulse")[1].get_xdata()) == [4.81, 4.81]
+    #no STN-then-GPi pair in that table: its panel keeps the single on top and its rows are empty
+    assert len(traces(panel(fig, 0, 2, 5))) == 1 and not marks(panel(fig, 0, 2, 5), "pulse")
+    #other channels and bursts in the table are passed over: a channel only lead 1 has, and a burst pulse averaged
+    #once, change nothing on the page, its small print included
+    more = pd.concat([table, wave("pp17_3", "lead1", (9, 1), second_ms=4.81), wave("single_1", "lead1", (9, 1)),
+                      wave("single_2", "lead1", (9, 1)), wave("burstlf_1", pulse=3).assign(nave=1)],
+                     ignore_index=True)
+    fig = plots.crosstalk_pairs_page(more, "c6-c5", clocks)
+    assert len(fig.axes) == 10
+    assert next(text.get_text() for text in fig.texts if text.get_gid() == "small print").startswith(
+        "s1. Average of 15 runs, not de-artifacted.")
+    #a channel on one lead only is a page of that lead only
+    fig = plots.crosstalk_pairs_page(more, "c9-c1", clocks_table(more))
+    assert len(fig.axes) == 5 and fig.get_figheight() == 5
+    made = plt.get_fignums()
+    assert len(made) == len(before) + 4
+    #a clock that is needed and isn't there, or has no sampling rate: the gray single can't be put on its pulse
+    unknown = clocks.copy()
+    unknown.loc[(unknown["condition"] == "single_2") & (unknown["lead"] == "lead1"), "clock_sample"] = np.nan
+    no_rate = clocks.copy()
+    no_rate.loc[no_rate["condition"] == "single_2", "fs"] = np.nan
+    #two channels of one lead that go by one pair name (a made-up name): their rows are two traces
+    twin = wave("pp17_1").assign(channel="lead1_c6-lead2_c5")
+    twin["time_ms"] += 0.01
+    for wrong, said in [((table, "c6-c5", unknown), "clock_sample for single_2 on lead1"),
+                        ((table, "c6-c5", no_rate), r"sampling rate \(fs\) for single_2"),
+                        ((table, "c6-c5", clocks.assign(fs=np.where(clocks["condition"] == "single_2", 2 * FS, FS))),
+                         "two sampling rates"),
+                        ((table, "c6-c5", clocks[clocks["condition"] != "pp17_4"]), "pp17_4"),
+                        ((table, "c6-c5", clocks.drop(columns="fs")), "fs"),
+                        ((table, "c6-c5", clocks.assign(study_id="s9")), "clock_sample for single_2"),
+                        ((table, "c6-c5", clocks.iloc[:0]), "clock_sample for single_2"),
+                        ((table, "c6-c5", pd.concat([clocks, clocks])), "more than once"),
+                        ((table, "c7-c6", clocks), "c7-c6"),
+                        ((table[table["condition"].str.startswith("single")], "c6-c5", clocks), "no pair condition"),
+                        ((table[table["condition"].str.startswith("burst")], "c6-c5", clocks), "no rows"),
+                        ((pd.concat([table, table]), "c6-c5", clocks), "more than once"),
+                        ((pd.concat([table, twin]), "c6-c5", clocks), "more than one channel named c6-c5"),
+                        ((pd.concat([table, table.assign(study_id="s2")]), "c6-c5", clocks), "one block")]:
+        with pytest.raises(ValueError, match=said):
+            plots.crosstalk_pairs_page(*wrong)
+    assert plt.get_fignums() == made #none left open by a refusal
+
+
+def test_crosstalk_pages_close_their_figure_when_drawing_fails(monkeypatch):
+    #something goes wrong after the figure is made: it is closed, and the caller's style is as it was
+    table = pairs_table()
+    before, size = plt.get_fignums(), matplotlib.rcParams["font.size"]
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("the drawing broke")
+
+    monkeypatch.setattr(plots, "draw_stack", broken)
+    with pytest.raises(RuntimeError, match="the drawing broke"):
+        plots.crosstalk_pairs_page(table, "c6-c5", clocks_table(table))
+    monkeypatch.setattr(plots, "_finish_page", broken)
+    with pytest.raises(RuntimeError, match="the drawing broke"):
+        plots.crosstalk_singles_page(table)
+    assert plt.get_fignums() == before and matplotlib.rcParams["font.size"] == size
+
+
+def test_crosstalk_pages_keep_their_own_look_under_the_callers_style():
+    #a caller with a dark style still gets the page's white paper, and keeps their own settings afterwards
+    table = pairs_table()
+    with matplotlib.rc_context({"figure.facecolor": "black", "axes.facecolor": "black", "figure.dpi": 50}):
+        for fig in (plots.crosstalk_singles_page(table), plots.crosstalk_pairs_page(table, "c6-c5", clocks_table(table))):
+            assert matplotlib.colors.to_hex(fig.get_facecolor()) == "#ffffff" and fig.dpi == 80
+            assert matplotlib.colors.to_hex(fig.axes[0].get_facecolor()) == "#ffffff"
+        assert matplotlib.rcParams["figure.facecolor"] == "black" and matplotlib.rcParams["figure.dpi"] == 50
