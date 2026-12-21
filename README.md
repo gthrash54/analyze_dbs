@@ -297,6 +297,47 @@ bottom, a panel per pair and a line per condition.
   where a stand-in for the single is set (uh3002 uses `probe_19`, as her code does). Without one, draw the other
   conditions from `branch="not_deartifacted"`.
 
+Stage 2 heatmaps:
+
+```python
+waves = stage2.stage2_waveforms([path], stims=["stim3"])                # one run, every condition
+lead2 = waves[waves["channel"].str.startswith("lead2_")]                # on one lead
+fig = plots.stage2_lead_heatmap(lead2[lead2["condition"].str.startswith("probe_")])
+fig = plots.stage2_lead_heatmap(lead2[lead2["condition"].str.startswith("pair_isi")])
+```
+
+`stage2_lead_heatmap` draws the same lead layout with a heatmap in every panel: a row of color per condition and
+time along the panel. It is for conditions that come in an order: the 19 probes after a burst, the pulse gaps of
+the pairs, the ten pulses of a burst. `draw_heatmap` draws one such panel on any axes. It is the plain
+drawing step: it orders rows by name and number as the lead figure does, but it marks no test pulse and refuses
+no condition by itself. Give a pair that still holds both pulses its test pulse in `row_pulses_ms`, or its second
+artifact sets the color limits. The points below are the lead figure's.
+
+- The rows go from the bottom up in the order the conditions are named and numbered: probe 1 at the bottom, the
+  shortest pulse gap at the bottom. The title says which condition is at the bottom and which at the top. Rows of
+  one numbered kind are named by their numbers (5 for `pair_isi5`), and at most 8 rows are named.
+- The rows are evenly spaced whatever their numbers, as in her rasters. The pulse gaps are not evenly spaced, so a
+  slope across the rows is not a rate.
+- The colors are signed: blue under zero, red over it, white at zero. `cmap=` takes any other colormap.
+- The values are mV as stored, with no filter and no z-score. Sarah's probe raster colors a z-score of the filtered
+  waveform, taken over all the channels, probes and times of one stimulating contact, in two panels with a z
+  each (early, and late shown to 40 ms). Her pair raster colors mV of the test pulse at the therapeutic amplitude,
+  for the gaps over 0.4 ms, to 30 ms. Both smooth between the cells. Which z to
+  use is not decided, so none is drawn here.
+- The color limits are the same either side of zero and come from the responses, as the y limits of
+  `stage2_lead_grid` do. The artifact is in the heatmap and is past the limits, so it has the color at the end of
+  the scale. By default one scale and one color bar serve the figure, so sizes compare over the lead.
+  `share="none"` gives each panel its own scale and color bar.
+- Not de-artifacted, a pair holds both pulses. Its test pulse is marked on its own row at the gap in its name, so
+  the marks step across the panel. De-artifacted, a pair's row is its test pulse's response, with time 0 at the
+  test pulse.
+- A cell is a sample. Nothing is resampled, smoothed or averaged. The rows share their columns, so the waveforms
+  of a panel must be on one time grid, and a table where they are not is refused.
+- Gray means no sample: past the end of a waveform, a condition the pair does not have, or a time in the window
+  that no row reaches. A pulse of a burst
+  stops at 7.7 ms, so drawn to 25 ms its row is gray from there on.
+- `rest` is refused. It has no pulse and is one waveform a channel.
+
 A figure function returns the figure and saves nothing. In a notebook the figure shows by itself at the end of its
 cell. Write `fig = plots.crosstalk_grid(...)`, since a bare call on a cell's last line shows it twice. In a script
 that makes many figures, close each one after saving it (`matplotlib.pyplot.close(fig)`).

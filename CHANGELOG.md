@@ -57,6 +57,15 @@ Figures (2026-12-17):
   come from each waveform's own response over the part shown, its own pulses left out, and a waveform that stops
   inside the response window (a pulse of a burst, cut where the next pulse comes) has its last 1 ms left out.
   Rest is drawn alone, over its whole length
+- `plots.stage2_lead_heatmap(data, conditions)` and `plots.draw_heatmap(ax, data)`: stage 2 conditions that come
+  in an order (the probes, the pulse gaps of the pairs, the pulses of a burst) as heatmaps, a row of color per
+  condition over time, in the lead layout of `stage2_lead_grid`. After her rasters, with these differences: the
+  panels are laid out as the lead, the values are mV as stored (her probe raster colors a z-score of the filtered
+  waveform, in an early and a late panel), the colors are signed with white at zero, the color limits come from
+  the response window, and a cell is a sample with nothing smoothed. The waveforms of a panel must share one time
+  grid, with no sample skipped. Gray is no sample, to the edges of the window. Not de-artifacted, a pair's test
+  pulse is marked on its own row. `draw_heatmap` alone orders rows by number, leaves the cut end of a burst pulse
+  out of its limits, and needs a pair's test pulse given
 - A figure's title now stops before the legend beside the panels, and its lines are shortened until the widest
   fits. A long title ran under the legend, and a title of uneven letters could still run off the figure
 - `crosstalk.crosstalk_clocks(paths)`: where each waveform was lined up (the block file's peaks, which count from
