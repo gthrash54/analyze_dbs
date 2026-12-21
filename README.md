@@ -338,6 +338,30 @@ artifact sets the color limits. The points below are the lead figure's.
   stops at 7.7 ms, so drawn to 25 ms its row is gray from there on.
 - `rest` is refused. It has no pulse and is one waveform a channel.
 
+Stage 2 measures by pair gap:
+
+```python
+mv = pd.read_csv("_tables/stage2/stage2_erna_mV.csv")
+pairs = mv[(mv["branch"] == "deartifacted") & mv["condition"].str.startswith("pair_isi")]
+one = pairs[(pairs["stim_lead"] == "lead1") & (pairs["lead"] == "lead1")]
+fig = plots.stage2_gap_measure_grid(one, "rms")
+```
+
+`stage2_gap_measure_grid` is `increment_measure_grid` with the pair gap where the depth was: a row per stimulating
+contact, a column per recording channel, a line per patient across the gaps and the mean of the patients.
+
+- The gaps are evenly spaced whatever their size, so a slope across them is not a rate. At most 7 are named. They
+  are drawn shortest first, whatever order `gaps=` gives them in.
+- A run made again (`stim2_run9`) is drawn as its contact. A patient with two runs or two blocks of one contact is
+  refused, with the names, since which take to draw is a choice.
+- The count of patients is written where it changes from the gap before and holds until the next number. With 27
+  gaps there is no room for one under each. A count next to the one before is written a little higher.
+- A de-artifacted pair is cut to the length of the single it was cleaned with. Where probe 19 stands in (about 25
+  ms), the pairs from about the 5 ms gap up end before 20 ms and have no value (uh3002 contact 5 already at 5 ms:
+  its signal ends at 19.98 ms).
+- The 16 ms gap has two names: `pair_isi16` (uh3002) and `pair_isi16dot12` (the others). They are drawn as two
+  gaps, as named.
+
 A figure function returns the figure and saves nothing. In a notebook the figure shows by itself at the end of its
 cell. Write `fig = plots.crosstalk_grid(...)`, since a bare call on a cell's last line shows it twice. In a script
 that makes many figures, close each one after saving it (`matplotlib.pyplot.close(fig)`).

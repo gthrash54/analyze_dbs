@@ -3154,3 +3154,155 @@ def test_stage2_lead_heatmap_refuses(monkeypatch):
     assert plt.get_fignums() == []
     plots.stage2_lead_heatmap(data)
     assert dict(matplotlib.rcParams) == before #the caller's settings are as they were
+
+
+#stage 2 measures by pair gap
+
+GAP_NAMES = ("pair_isi0dot3", "pair_isi5", "pair_isi10")
+
+
+def gap_value(patient, contact, channel, gap):
+    #a value that says where it is: tens the patient, units the contact, tenths the channel, hundredths the gap
+    return (patient + 1) * 10 + contact + channel / 10 + gap / 100
+
+
+GAP_RUNS = {"s1": ("stim2", "stim3"), "s2": ("stim2", "stim3_run9")}
+
+
+def gap_measures(runs=None, gaps=GAP_NAMES, channels=("lead1_c5-lead1_c6", "lead1_c6-lead1_c7"), **labels):
+    #one row per (patient, run, channel, gap) of a stage 2 measure table, de-artifacted, lead 1 recording and
+    #stimulating. runs: {patient: its runs} (default GAP_RUNS)
+    runs = GAP_RUNS if runs is None else runs
+    rows = []
+    for p, (study, stims) in enumerate(runs.items()):
+        for stim in stims:
+            contact = int(stim[4]) if stim[4:5].isdigit() else 0
+            for c, channel in enumerate(channels):
+                for g, gap in enumerate(gaps):
+                    rows.append({"study_id": study, "block": "dbs1", "retake": None, "stim": stim,
+                                 "stim_lead": "lead1", "lead": "lead1", "target": "stn", "stimulating": True,
+                                 "branch": "deartifacted", "condition": gap, "channel": channel,
+                                 "rms": gap_value(p, contact, c, g)})
+    return pd.DataFrame(rows).assign(**labels)
+
+
+def test_stage2_gap_measure_grid_a_panel_per_contact_and_pair_a_line_per_patient():
+    data = gap_measures()
+    #s2 has no value at 10 ms on contact 3, c5-c6 (the pair's response ends before 20 ms)
+    gone = (data["study_id"] == "s2") & (data["stim"] == "stim3_run9") & (data["condition"] == "pair_isi10") \
+        & (data["channel"] == "lead1_c5-lead1_c6")
+    data.loc[gone, "rms"] = np.nan
+    fig = plots.stage2_gap_measure_grid(data)
+    axes = [ax for ax in fig.axes if ax.get_lines()]
+    assert len(axes) == 4 #contacts 2 and 3 by c5-c6 and c6-c7: stim3_run9 is contact 3
+    grid = {(ax.get_ylabel().split("\n")[0], ax.get_title() or None): ax for ax in axes}
+    assert [ax.get_title() for ax in axes] == ["c5-c6", "c6-c7", "", ""]
+    assert [ax.get_ylabel().split("\n")[0] for ax in axes] == ["stim contact 2", "", "stim contact 3", ""]
+    lowest = axes[2]
+    lines = {line.get_label(): line for line in lowest.get_lines() if line.get_gid() == "patient"}
+    np.testing.assert_allclose(lines["s1"].get_ydata(), [10 + 3 + 0, 10 + 3 + 0.01, 10 + 3 + 0.02])
+    np.testing.assert_allclose(lines["s2"].get_ydata(), [20 + 3 + 0, 20 + 3 + 0.01, np.nan])
+    mean, = [line for line in lowest.get_lines() if line.get_gid() == "mean"]
+    np.testing.assert_allclose(mean.get_ydata(), [18.0, 18.01, 13.02]) #at 10 ms only s1 has a value
+    assert [t.get_text() for t in lowest.texts if t.get_gid() == "count"] == ["1"]
+    assert [label.get_text() for label in lowest.get_xticklabels()] == ["0.3", "5", "10"]
+    assert "evenly spaced" in fig.get_supxlabel()
+    #every panel: each patient's line is its own values at that contact and channel, at x 0, 1, 2
+    for ax, (contact, c) in zip(axes, [(2, 0), (2, 1), (3, 0), (3, 1)]):
+        for line in ax.get_lines():
+            if line.get_gid() != "patient":
+                continue
+            p = int(line.get_label()[1]) - 1
+            want = [gap_value(p, contact, c, g) for g in range(3)]
+            if (line.get_label(), contact, c) == ("s2", 3, 0):
+                want[2] = np.nan
+            np.testing.assert_allclose(line.get_ydata(), want)
+            np.testing.assert_array_equal(line.get_xdata(), [0, 1, 2])
+    #another measure column is drawn, not rms
+    other = data.assign(freq=data["rms"] * 2)
+    freq = plots.stage2_gap_measure_grid(other, "freq")
+    line = next(line for line in freq.axes[0].get_lines() if line.get_label() == "s1")
+    np.testing.assert_allclose(line.get_ydata(), [2 * gap_value(0, 2, 0, g) for g in range(3)])
+    title = said(fig)
+    assert title.startswith("stage 2 rms by pair gap") and "2 patients" in title and "lead 1" in title
+    assert len(grid) == 4
+
+
+def test_stage2_gap_measure_grid_names_at_most_seven_gaps():
+    gaps = [f"pair_isi{k}" for k in range(1, 13)]
+    fig = plots.stage2_gap_measure_grid(gap_measures(gaps=gaps), gaps=gaps)
+    ax = [ax for ax in fig.axes if ax.get_lines()][-1] #the bottom row: it names the gaps
+    labels = [label.get_text() for label in ax.get_xticklabels()]
+    assert len(labels) == 12 and labels == ["1", "", "3", "", "5", "", "7", "", "9", "", "11", ""]
+    #the gaps go by their size, whatever order the table has them in
+    shuffled = gap_measures(gaps=("pair_isi10", "pair_isi0dot3", "pair_isi5"))
+    for fig in (plots.stage2_gap_measure_grid(shuffled),
+                plots.stage2_gap_measure_grid(shuffled, gaps=["pair_isi10", "pair_isi5", "pair_isi0dot3"])):
+        ax = [ax for ax in fig.axes if ax.get_lines()][-1] #the bottom row: it names the gaps
+        assert [label.get_text() for label in ax.get_xticklabels()] == ["0.3", "5", "10"]
+        line = next(line for line in ax.get_lines() if line.get_label() == "s1")
+        #in shuffled, pair_isi10 is gap index 0, pair_isi0dot3 is 1 and pair_isi5 is 2
+        np.testing.assert_allclose(line.get_ydata(), [gap_value(0, 3, 1, g) for g in (1, 2, 0)])
+
+
+def test_stage2_gap_measure_grid_refuses():
+    plt.close("all")
+    with pytest.raises(ValueError, match="probe_1 is not a pair"):
+        plots.stage2_gap_measure_grid(gap_measures(gaps=("pair_isi5", "probe_1")))
+    #two runs of one contact for one patient: which to draw is a choice
+    with pytest.raises(ValueError, match=r"s2 contact 3 has 2 runs \(stim3, stim3_run9\)"):
+        plots.stage2_gap_measure_grid(gap_measures(runs={"s1": ("stim3",), "s2": ("stim3", "stim3_run9")}))
+    #two blocks of one contact, whatever the run names
+    takes = pd.concat([gap_measures(runs={"s1": ("stim3",)}, block="dbs2_3"),
+                       gap_measures(runs={"s1": ("stim3",)}, block="dbs2_3_2")])
+    with pytest.raises(ValueError, match=r"s1 contact 3 has 2 runs \(stim3 of dbs2_3, stim3 of dbs2_3_2\)"):
+        plots.stage2_gap_measure_grid(takes)
+    #the second take only at a gap that isn't drawn: still refused
+    late = takes[(takes["block"] == "dbs2_3") | (takes["condition"] == "pair_isi10")]
+    with pytest.raises(ValueError, match="has 2 runs"):
+        plots.stage2_gap_measure_grid(late, gaps=["pair_isi0dot3"])
+    with pytest.raises(ValueError, match="the rows have no stim lead"):
+        plots.stage2_gap_measure_grid(gap_measures(stim_lead=None))
+    with pytest.raises(ValueError, match="the rows have no stimulating"):
+        plots.stage2_gap_measure_grid(gap_measures(stimulating=np.nan))
+    two = pd.concat([gap_measures(), gap_measures(lead="lead2")])
+    with pytest.raises(ValueError, match="one lead"):
+        plots.stage2_gap_measure_grid(two)
+    with pytest.raises(ValueError, match="one branch"):
+        plots.stage2_gap_measure_grid(pd.concat([gap_measures(), gap_measures(branch="not_deartifacted")]))
+    with pytest.raises(ValueError, match="no rows for pair_isi7"):
+        plots.stage2_gap_measure_grid(gap_measures(), gaps=["pair_isi5", "pair_isi7"])
+    with pytest.raises(ValueError, match="not a run name"):
+        plots.stage2_gap_measure_grid(gap_measures(runs={"s1": ("stimX",)}))
+    assert plt.get_fignums() == []
+
+
+def test_stage2_gap_measure_grid_writes_a_count_where_it_changes():
+    #28 gaps leave no room for a count under each: one is written where the count changes from the gap before,
+    #back to everyone too. s2 lacks 5 and 10 ms, so counts 2 1 1 2 are written as 1 at 5 ms and 2 at 12.04 ms
+    gaps = ("pair_isi0dot3", "pair_isi5", "pair_isi10", "pair_isi12dot04")
+    data = gap_measures(runs={"s1": ("stim3",), "s2": ("stim3",)}, gaps=gaps, channels=("lead1_c5-lead1_c6",))
+    data.loc[(data["study_id"] == "s2") & data["condition"].isin(["pair_isi5", "pair_isi10"]), "rms"] = np.nan
+    fig = plots.stage2_gap_measure_grid(data)
+    ax, = [ax for ax in fig.axes if ax.get_lines()]
+    written = [(t.get_text(), t.xy[0]) for t in ax.texts if t.get_gid() == "count"]
+    assert written == [("1", 1), ("2", 3)]
+    #a panel that starts short writes its count at the first gap
+    data.loc[(data["study_id"] == "s2") & (data["condition"] == "pair_isi0dot3"), "rms"] = np.nan
+    fig = plots.stage2_gap_measure_grid(data)
+    ax, = [ax for ax in fig.axes if ax.get_lines()]
+    assert [(t.get_text(), t.xy[0]) for t in ax.texts if t.get_gid() == "count"] == [("1", 0), ("2", 3)]
+    #counts in neighboring columns are written at two heights, so they never run together
+    data = gap_measures(runs={"s1": ("stim3",), "s2": ("stim3",), "s3": ("stim3",)}, gaps=gaps,
+                        channels=("lead1_c5-lead1_c6",))
+    data.loc[(data["study_id"] == "s3") & (data["condition"] == "pair_isi0dot3"), "rms"] = np.nan
+    data.loc[(data["study_id"] != "s1") & (data["condition"] == "pair_isi5"), "rms"] = np.nan
+    fig = plots.stage2_gap_measure_grid(data)
+    ax, = [ax for ax in fig.axes if ax.get_lines()]
+    notes = [t for t in ax.texts if t.get_gid() == "count"]
+    assert [(t.get_text(), t.xy[0]) for t in notes] == [("2", 0), ("1", 1), ("3", 2)]
+    heights = [t.xyann[1] for t in notes]
+    assert heights[0] != heights[1] and heights[1] != heights[2] and heights[0] == heights[2]
+    fig.draw_without_rendering()
+    boxes = [t.get_window_extent() for t in notes]
+    assert not any(a.overlaps(b) for k, a in enumerate(boxes) for b in boxes[k + 1:])

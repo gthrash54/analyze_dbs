@@ -57,6 +57,10 @@ Figures (2026-12-17):
   come from each waveform's own response over the part shown, its own pulses left out, and a waveform that stops
   inside the response window (a pulse of a burst, cut where the next pulse comes) has its last 1 ms left out.
   Rest is drawn alone, over its whole length
+- `plots.stage2_gap_measure_grid(data, value)`: a stage 2 measure across patients by pair gap, a row per stimulating
+  contact and a column per channel, a line per patient and the mean, as `increment_measure_grid` by depth. Gaps are
+  evenly spaced, a rerun contact is its contact, two takes of one contact are refused, and the count is written
+  where it changes
 - `plots.stage2_lead_heatmap(data, conditions)` and `plots.draw_heatmap(ax, data)`: stage 2 conditions that come
   in an order (the probes, the pulse gaps of the pairs, the pulses of a burst) as heatmaps, a row of color per
   condition over time, in the lead layout of `stage2_lead_grid`. After her rasters, with these differences: the
