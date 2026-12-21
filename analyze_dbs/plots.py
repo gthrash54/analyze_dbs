@@ -599,9 +599,12 @@ def _room_for_counts(axes, tables) -> None:
             ax.set_ylim(low - 0.16 * span, high + 0.06 * span)
 
 
-def _draw_patient_table(ax, table, labels: dict, colors: dict, mean: bool, ends: float = 0.5) -> dict:
+def _draw_patient_table(ax, table, labels: dict, colors: dict, mean: bool, ends: float = 0.5,
+                        changes: bool = False) -> dict:
     #draws a _patient_table: a line per row over the columns at 0, 1, 2 ..., the mean of the rows, and the counts.
-    #ends is the room at each end of the x axis, in steps between ticks
+    #ends is the room at each end of the x axis, in steps between ticks. A count is written under every column
+    #where it isn't everyone, or with changes only where it differs from the column before (back to everyone too),
+    #for x axes too crowded for a number under each
     positions = np.arange(table.shape[1])
     lines = {}
     for name, values in zip(table.index, table.to_numpy(float)):
@@ -613,10 +616,16 @@ def _draw_patient_table(ax, table, labels: dict, colors: dict, mean: bool, ends:
                              marker="o", markersize=5.5, label="mean", zorder=3, gid="mean")
     #the counts are a row of numbers under their points, named once by an "n" left of the first: "n = 2" under
     #every point runs into its neighbor where the ticks are close
-    first = None
+    first, before, last, high = None, len(table), None, False
     for position, count in zip(positions, table.notna().sum(axis=0)):
-        if count != len(table):
-            note = ax.annotate(str(count), (position, 0), xycoords=("data", "axes fraction"), xytext=(0, 2),
+        write = count != before if changes else count != len(table)
+        before = count
+        if write:
+            #a count next to the one before is written higher, so neighbors never run together
+            high = changes and last is not None and position - last == 1 and not high
+            last = position
+            note = ax.annotate(str(count), (position, 0), xycoords=("data", "axes fraction"),
+                               xytext=(0, 10 if high else 2),
                                textcoords="offset points", ha="center", va="bottom", fontsize=7, color=MARK_COLOR,
                                gid="count")
             first = note if first is None else first
@@ -2586,5 +2595,158 @@ def stage2_lead_heatmap(data, conditions=None, *, labels=None, xlim=None, vlim=N
             _fit_title(fig, said)
     except Exception:
         plt.close(fig) #a figure that was refused part way isn't left open to show up half drawn
+        raise
+    return fig
+
+
+#stage 2 measures by pair gap
+
+GAP_TICKS = 7 #a figure of measures by pair gap names at most this many gaps on its x axis
+
+
+def _contact_of_run(stim):
+    #the contact a stage 2 run stimulates: stim3 -> 3, stim2_run9 (contact 2 run again) -> 2. None for another name
+    found = re.fullmatch(r"stim(\d+)(?:_run(\d+))?", str(stim))
+    return int(found[1]) if found else None
+
+
+def _lead_pair_order(pair: str) -> tuple:
+    #her 12 stage 2 pairs from the top of the lead down, in her order within a row (LEAD_PLACES), any other after
+    return (*LEAD_PLACES[pair], "") if pair in LEAD_PLACES else (len(LEAD_ROWS), 0, pair)
+
+
+def stage2_gap_measure_grid(data, value: str = "rms", gaps=None, *, ylabel=None, title=None, colors=None,
+                            sharey: str = "row", panel_size=(1.9, 1.9)) -> Figure:
+    """
+    One stage 2 measure across patients, by the pulse gap of the pairs: a row per stimulating contact, a column per
+    recording channel, and in each panel every patient's value joined by a line across the gaps, with the mean of
+    the patients (as increment_measure_grid does by depth)
+    Input: data: rows of a stage 2 measure table (the release's stage2_erna_mV.csv or stage2_erna_z.csv) for one
+        recording lead and one branch, pairs only: one row per (patient, run, channel, pair gap); value: the
+        measure's column (rms, n_peaks, freq, latencies_1, amplitudes_1, coastline ...); gaps: the pair conditions
+        on the x axis (default: every pair in the table), drawn shortest gap first whatever order they are given in; ylabel: what the value is,
+        with its units (default: the column's name); title: the figure's title; colors: as increment_measure_grid;
+        sharey: "row" or "none"; panel_size: (width, height) of one panel in inches
+    Returns: the Figure. The gaps are evenly spaced, whatever their size, as the depths of increment_measure_grid
+        are: a slope across them is not a rate. At most GAP_TICKS of them are named. A row is a stimulating
+        contact: a run made again (stim2_run9) is its contact's. Columns are the channels in the table, her pairs
+        from the top of the lead down. The title says the measure, the branch, the lead that recorded and whether
+        it stimulates, and how many patients are drawn
+    No value is combined: each contact and channel is its own panel, and every patient counts once in a mean, over
+    the patients with a value at that gap. The count is written where it changes from the gap before (there are too
+    many gaps for one under each): it holds until the next number. A count next to the one before is written higher. A de-artifacted pair is cut
+    to the length of the single it was cleaned with, so where that single is short (probe 19 stands in, about 25
+    ms) the gaps from about 5 ms up end before 20 ms and have no value: the table's reason column says why
+    Raises ValueError, with no figure left open, for no rows, a column missing, more than one recording lead or
+        branch (or stimulating lead, where the table has the column), a condition that isn't a pair, a run name
+        that isn't stimN or stimN_runM, a gap asked for twice or that the table doesn't hold, an unknown sharey, a
+        color matplotlib doesn't know, or a patient with two runs or blocks of one contact (the message names
+        them: which take to draw is a choice)
+    """
+    for column in (value, "study_id", "stim", "lead", "branch", "condition", "channel"):
+        if column not in data.columns:
+            raise ValueError(f"the table has no {column!r} column (it has: {', '.join(map(str, data.columns))})")
+    if len(data) == 0:
+        raise ValueError("no rows to draw")
+    if sharey not in ("row", "none"):
+        raise ValueError(f"sharey must be 'row' or 'none', not {sharey!r}")
+    one = {}
+    for column in ("lead", "branch", *(c for c in ("stim_lead", "stimulating") if c in data.columns)):
+        held = _distinct(data[column])
+        if len(held) != 1:
+            raise ValueError(f"stage2_gap_measure_grid draws one {column.replace('_', ' ')}, and this table holds "
+                             f"{len(held)} ({', '.join(map(str, held[:4]))}): pick one")
+        if held[0] is None or str(held[0]).strip() == "":
+            raise ValueError(f"the rows have no {column.replace('_', ' ')}: every row needs one")
+        one[column] = held[0]
+    for column in ("study_id", "stim", "channel", "condition"):
+        _labels(data, column)
+    held = list(dict.fromkeys(data["condition"]))
+    single = [str(c) for c in held if _stage2_gap_ms(c) is None]
+    if single:
+        raise ValueError(f"{', '.join(single)} is not a pair: this figure draws the pairs by their gap")
+    held = sorted(held, key=_stage2_gap_ms)
+    gaps = held if gaps is None else list(gaps)
+    if not gaps:
+        raise ValueError("no gap asked for")
+    twice = sorted({str(gap) for gap in gaps if gaps.count(gap) > 1})
+    if twice:
+        raise ValueError(f"{', '.join(twice)} is asked for twice")
+    missing = [str(gap) for gap in gaps if gap not in held]
+    if missing:
+        raise ValueError(f"no rows for {', '.join(missing)} (the table holds: {', '.join(map(str, held))})")
+    contacts = data["stim"].map(_contact_of_run)
+    if contacts.isna().any():
+        raise ValueError(f"{data['stim'][contacts.isna()].iloc[0]} is not a run name stage 2 uses (stim3, or "
+                         f"stim2_run9 for contact 2 run again)")
+    gaps = sorted(gaps, key=_stage2_gap_ms)
+    data = data.assign(_contact=contacts.astype(int), _pair=data["channel"].map(pair_name))
+    #one take a patient and contact, over every gap the table holds: a run made again, or a second block, is a
+    #choice, and leaving out the gap where the second take sits doesn't make it
+    take = ["study_id", "_contact", "stim", *(c for c in ("block",) if c in data.columns)]
+    takes = data[take].drop_duplicates()
+    twice = takes[takes.duplicated(["study_id", "_contact"], keep=False)]
+    if len(twice):
+        study, contact = twice.iloc[0][["study_id", "_contact"]]
+        mine = twice[(twice["study_id"] == study) & (twice["_contact"] == contact)]
+        names = sorted({str(row["stim"]) + (f" of {row['block']}" if "block" in mine and mine["block"].nunique() > 1
+                                              else "") for _, row in mine.iterrows()})
+        more = twice.drop_duplicates(["study_id", "_contact"]).shape[0] - 1
+        raise ValueError(f"{study} contact {contact} has {len(names)} runs ({', '.join(names)})"
+                         + (f", and {more} more like it" if more else "")
+                         + ": a patient's values at a contact come from one run, so pick one")
+    data = data[data["condition"].isin(gaps)]
+    stims = sorted(pd.unique(data["_contact"]))
+    pairs = sorted(pd.unique(data["_pair"]), key=_lead_pair_order)
+    patients = sorted(set(_labels(data, "study_id")))
+    if colors is None:
+        colors = dict(zip(patients, CATEGORICAL)) if len(patients) <= len(CATEGORICAL) else {}
+    colors = _patient_colors(patients, colors)
+    every = int(np.ceil(len(gaps) / GAP_TICKS))
+    ticks = {gap: f"{_stage2_gap_ms(gap):g}" if k % every == 0 else "" for k, gap in enumerate(gaps)}
+    tables = {(stim, pair): _patient_table(data[(data["_contact"] == stim) & (data["_pair"] == pair)]
+                                           .drop(columns=["_pair", "_contact"]), "condition", value, gaps,
+                                           "study_id", patients)
+              for stim in stims for pair in pairs}
+    what = value if ylabel is None else ylabel
+    fig = _new_figure(panel_size[0] * len(pairs) + 1.9, panel_size[1] * len(stims) + 1.1)
+    try:
+        with matplotlib.rc_context(STYLE):
+            axes = fig.subplots(len(stims), len(pairs), squeeze=False, sharex=True,
+                                sharey="row" if sharey == "row" else False)
+            for r, stim in enumerate(stims):
+                for k, pair in enumerate(pairs):
+                    ax, table = axes[r, k], tables[stim, pair]
+                    if table.notna().any(axis=None):
+                        _draw_patient_table(ax, table, ticks, colors, mean=True, ends=DEPTH_ENDS, changes=True)
+                    else:
+                        ax.text(0.5, 0.5, "no values", transform=ax.transAxes, ha="center", va="center",
+                                color=MARK_COLOR)
+                        ax.set_xticks(np.arange(len(gaps)), [ticks[gap] for gap in gaps])
+                        ax.set_xlim(-DEPTH_ENDS, len(gaps) - 1 + DEPTH_ENDS)
+                    if r == 0:
+                        ax.set_title(pair)
+                    if k == 0:
+                        ax.set_ylabel(f"stim contact {stim}\n{what}")
+                    if sharey == "none":
+                        _room_for_counts([ax], [table])
+                if sharey == "row":
+                    _room_for_counts(axes[r], [tables[stim, pair] for pair in pairs])
+            fig.supxlabel("pair gap (ms), evenly spaced: not to scale")
+            count = f"{len(patients)} patient{'' if len(patients) == 1 else 's'}"
+            branch = {"deartifacted": "", "not_deartifacted": ", not de-artifacted"}.get(one["branch"],
+                                                                                         f", {one['branch']}")
+            stimulating = one.get("stimulating")
+            role = ""
+            if isinstance(stimulating, (bool, np.bool_)):
+                role = ", the lead that stimulates" if stimulating else " while the other lead stimulates"
+            words = _lead_of_patients(data, one["lead"])
+            said = fig.suptitle(title if title is not None else
+                                f"stage 2 {value} by pair gap{branch}: recorded on {words}{role}. {count}")
+            _patient_legend(fig, patients, colors)
+            fig.draw_without_rendering()
+            _fit_title(fig, said)
+    except Exception:
+        plt.close(fig)
         raise
     return fig
